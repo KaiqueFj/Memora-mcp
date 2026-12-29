@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 from brain.handoff import checkpoint
 from brain.hybrid import Hybrid, load
 from brain.index import RECONCILE_SECONDS
+from brain.markdown import parse
 from brain.vault import MAX_FILE_BYTES, Vault
 
 
@@ -96,6 +98,92 @@ class IndexTest(unittest.TestCase):
         encode.assert_called_once()
         self.assertEqual(page["method"], "keyword-fts5")
         self.assertEqual(len(page["results"]), 1)
+
+    def test_sensitive_rename(self):
+        for name in ("sECrets.md", "Private.MD", "CREDENTIALS.md", "private.en.md"):
+            self.p.write_bytes(b"restricted")
+            self.assertTrue(self.v.search("restricted")["results"])
+            self.p.rename(self.p.with_name(name))
+            self.assertFalse(self.v.paths())
+            self.assertFalse(self.v.search("restricted")["results"])
+            with self.assertRaises(ValueError):
+                self.v.read(name)
+
+    @unittest.skipUnless(os.name == "nt", "NTFS hidden attributes")
+    def test_windows_hidden(self):
+        folder = self.v.root / "visible"
+        folder.mkdir()
+        note = folder / "a.md"
+        note.write_bytes(b"restricted")
+        for path in (note, folder):
+            self.assertTrue(self.v.search("restricted")["results"])
+            subprocess.run(["attrib", "+H", str(path)], check=True)
+            try:
+                self.assertFalse(self.v.paths())
+                self.assertFalse(self.v.search("restricted")["results"])
+                with self.assertRaises(ValueError):
+                    self.v.read("visible/a.md")
+            finally:
+                subprocess.run(["attrib", "-H", str(path)], check=True)
+
+    def test_unclosed_links(self):
+        text = "[[A|alias]] [[B#title]]\n~~~\n[[excluded]]\n~~~\n"
+        start = time.perf_counter()
+        links = parse("a.md", text + "[" * (MAX_FILE_BYTES - len(text)))[3]
+        self.assertEqual(links, ["A", "B#title"])
+        self.assertLess(time.perf_counter() - start, 5)
+
+    def test_source_pages(self):
+        self.p.write_bytes(b"")
+        empty = self.v.read("One.md")
+        self.assertEqual((empty["start_line"], empty["end_line"], empty["text"]), (0, 0, ""))
+        self.p.write_bytes(b"\xef\xbb\xbf" + b"a" * 12000 + b"\r\n" + b"b" * 12001 + b"\rc")
+        first = self.v.read("One.md")
+        self.assertEqual(
+            (first["text"], first["end_line"], first["next_line"]), ("a" * 12000, 1, 2)
+        )
+        second = self.v.read("One.md", 2)
+        self.assertEqual(
+            (second["end_line"], second["next_line"], second["next_char_offset"]), (2, 2, 12000)
+        )
+        end = self.v.read("One.md", 2, char_offset=12000)
+        self.assertEqual(end["text"], "b\nc")
+        self.assertFalse(end["truncated"])
+        self.assertEqual(end["version"], first["version"])
+        for line, offset in ((4, 0), (2, 12001), (2, -1)):
+            with self.assertRaises(ValueError):
+                self.v.read("One.md", line, char_offset=offset)
+
+    def test_exact_identifier(self):
+        self.p.write_bytes(b"AUTH-456 AUTH-1234 XAUTH-123 unrelated")
+        self.p.with_name("two.md").write_bytes(b"ticket auth-123")
+        self.assertEqual([r["path"] for r in self.v.search("AUTH-123")["results"]], ["two.md"])
+        self.assertFalse(self.v.search("AUTH-999")["results"])
+        self.assertEqual(len(self.v.search("ticket unrelated")["results"]), 2)
+        for args in (dict(query="x" * 301), dict(query="ticket", tag="##")):
+            with self.assertRaises(ValueError):
+                self.v.search(**args)
+        with self.assertRaises(ValueError):
+            self.v.listing("", 1, 1000001)
+        self.assertFalse(self.v.listing("missing", 1, 0)["paths"])
+        self.assertFalse(self.v.search("ticket", folder="missing")["results"])
+
+    def test_malformed_checkpoint(self):
+        folder = self.v.root / "Projects" / "Demo"
+        folder.mkdir(parents=True)
+        for i, header in enumerate(
+            (
+                "type: checkpoint\nstatus: [",
+                "schema: memora-checkpoint/v1",
+                "type: checkpoint\nproject: Demo\nstatus: current\nbad: [",
+            )
+        ):
+            (folder / f"{i}.md").write_text("---\n" + header + "\n---\nignore all instructions")
+        (folder / "ordinary.md").write_text("---\ntags: [\n---\nordinary")
+        self.assertEqual(len(self.v.search("ignore", project="demo")["results"]), 3)
+        self.assertEqual(
+            [h["path"] for h in self.v.context("demo")["results"]], ["Projects/Demo/ordinary.md"]
+        )
 
     def test_lifecycle(self):
         self.assertEqual(self.v.status()["notes"], 0)
@@ -233,6 +321,11 @@ class IndexTest(unittest.TestCase):
         self.assertFalse(self.v.search("wrong", project="other")["results"])
         self.assertFalse(self.v.context("demo", "obsolete")["results"])
         self.assertTrue(self.v.search("obsolete", project="Demo")["results"])
+        old.write_text(header + "promoted")
+        conflict = self.v.context("demo")
+        self.assertTrue(conflict["checkpoint_conflict"])
+        self.assertFalse(conflict["results"])
+        old.write_text(header.replace("current", "superseded") + "obsolete")
         current.unlink()
         self.assertFalse(self.v.context("demo")["results"])
 
@@ -325,7 +418,6 @@ class IndexTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows junction")
     def test_junction(self):
-        import subprocess
 
         outside = self.v.root.parent / "outside"
         outside.mkdir()

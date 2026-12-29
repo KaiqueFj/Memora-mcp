@@ -52,14 +52,14 @@ class Reader:
         )
 
     @scoped
-    def read(self, db, identity, path, start_line, line_count):
+    def read(self, db, identity, path, start_line, line_count, char_offset=0):
         row = db.execute(
             """SELECT doc_id, revision, version, body FROM documents
                           WHERE vault_id=%s AND path=%s""",
             (identity["vault_id"], approved(path)),
         ).fetchone()
         source = dict(identity, path=path, doc_id=str(row["doc_id"]), revision=row["revision"])
-        return excerpt(source, row["body"], row["version"], start_line, line_count)
+        return excerpt(source, row["body"], row["version"], start_line, line_count, char_offset)
 
     def context(self, project, query, limit, offset):
         if not project.strip():
@@ -81,13 +81,9 @@ class Reader:
         offset=0,
         context=False,
     ):
-        if (
-            not 1 <= limit <= 20
-            or not 0 <= offset <= 1000000
-            or any(len(x) > 300 for x in (project, tag, note_type, query))
-        ):
+        if not 1 <= limit <= 20 or not 0 <= offset <= 1000000:
             raise ValueError
-        terms = search_terms(query, context)
+        terms, identifier = search_terms(query, context, project, tag, note_type)
         args = dict(
             vault=identity["vault_id"],
             folder=approved(folder, folder=True),
@@ -95,6 +91,7 @@ class Reader:
             kind=note_type.casefold(),
             tag=tag.lstrip("#").casefold(),
             terms=" | ".join(terms),
+            identifier=f"(^|[^[:alnum:]_-]){identifier}($|[^[:alnum:]_-])" if identifier else "",
             limit=limit + 1,
             offset=offset,
             context=context,
@@ -122,7 +119,10 @@ class Reader:
                 FROM documents d JOIN sections s USING(vault_id,doc_id,revision),
                      to_tsquery('simple',%(terms)s) q
                 WHERE vault_id=%(vault)s AND starts_with(path,%(folder)s)
-                  AND (%(terms)s='' OR keywords @@ q)
+                  AND CASE WHEN %(identifier)s<>'' THEN
+                      (regexp_replace(path,'^.*/|[.]md$','','gi') || ' ' || heading || ' ' || s.excerpt)
+                         ~* %(identifier)s
+                      ELSE %(terms)s='' OR keywords @@ q END
                   AND (%(project)s='' OR project=%(project)s)
                   AND (%(kind)s='' OR kind=%(kind)s)
                   AND (%(tag)s='' OR %(tag)s=ANY(tags))

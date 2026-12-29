@@ -252,13 +252,26 @@ def summarize(rows):
     return out
 
 
+# Frozen one-based positive case numbers prevent a new hit masking a lost one.
+LEXICAL_FLOORS = {
+    "Farol": ({*range(1, 13), 16, 21, 22}, 0.6818, 3),
+    "Serra": ({*range(1, 11), 12, 14, 15, 21, 22}, 0.6591, 3),
+    "Marina": ({*range(1, 12), 15, 21, 22}, 0.5833, 7),
+}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--hybrid", type=Path, help="Directory with pinned offline E5 files")
-    directory = parser.parse_args().hybrid
+    parser.add_argument(
+        "--extended", action="store_true", help="Include Marina in the lexical gate"
+    )
+    args = parser.parse_args()
+    directory = args.hybrid
+    extended = args.extended or directory is not None
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) / "vault"
-        sources = corpus(root, extended=bool(directory))
+        sources = corpus(root, extended=extended)
         vault = Vault(root)
         vault.index = root.parent / "eval.db"
         start = time.perf_counter()
@@ -269,7 +282,7 @@ def main():
             chunks=status["chunks"],
         )
         if (status["health"], status["notes"], status["chunks"]) != (
-            ("ok", 36, 72) if directory else ("ok", 24, 48)
+            ("ok", 36, 72) if extended else ("ok", 24, 48)
         ):
             raise ValueError("Unexpected corpus")
 
@@ -281,10 +294,24 @@ def main():
                 raise ValueError("Index changed during evaluation")
             return page["results"]
 
-        projects = tuple(JUDGMENTS) if directory else ("Farol", "Serra")
+        projects = tuple(JUDGMENTS) if extended else ("Farol", "Serra")
         for project in projects:
             rows = evaluate(fetch, sources, project)
-            report[project] = dict(summary=summarize(rows), rows=rows)
+            summary = summarize(rows)
+            required, mrr, empty = LEXICAL_FLOORS[project]
+            found = {i for i, row in enumerate(rows, 1) if row["rank"]}
+            metrics = summary["all"]
+            if (
+                metrics["n"] != 22
+                or metrics["negatives"] != (10 if project == "Marina" else 4)
+                or not required <= found
+                or metrics["mrr5"] < mrr
+                or metrics["empty"] < empty
+            ):
+                raise ValueError(
+                    f"Lexical regression in {project} {metrics}, lost cases {sorted(required - found)}"
+                )
+            report[project] = dict(summary=summary, rows=rows)
         if directory:
             from brain.hybrid import load
 
