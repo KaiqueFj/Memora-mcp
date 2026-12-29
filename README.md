@@ -28,7 +28,11 @@ Source: 01-Projects/AtendeFlow/Decisions.md (lines 5-11)
 
 Try `observability` to find what the team decided to log. Type `/checkpoint` to see the open issue and next step, then `/quit` to leave. The playground searches the bundled notes by keyword and quotes matching passages. You can [inspect the source](demo-vault/01-Projects/AtendeFlow/Decisions.md) or open `demo-vault` in Obsidian.
 
-## Optional AI demo with Codex
+## Connect an MCP client
+
+[Set up Codex, Claude Code, Gemini CLI or Grok Build](docs/technical-notes.md#local-mcp-clients) with the same local server and fictional notes. You can check the tools for free before starting a model session.
+
+### Optional AI demo with Codex
 
 With a signed-in Codex CLI and PowerShell on Windows, run these commands from the repository. This step sends fictional context to Codex and uses your account allowance.
 

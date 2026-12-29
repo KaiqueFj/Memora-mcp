@@ -17,6 +17,72 @@ python -m venv .venv
 Open **demo-vault** as an additional vault in Obsidian if you want to edit an isolated example.
 Search returns indexed evidence. Read the note to verify it. The server needs no API key or hosted service.
 
+## Local MCP clients
+
+Run the Windows setup above first. The smoke test uses the Python MCP client and needs no AI account.
+For an optional CLI check, choose one example below. Replace `C:/src/Memora-mcp` with your absolute
+checkout path. Use a disposable profile and a folder you trust. Merge only the new entry into existing
+settings, keep machine paths out of Git and remove the entry afterwards. Starting a model session
+can send tool results to a provider and use your allowance.
+
+**Codex CLI and Grok Build** use the same TOML here. For Codex use `~/.codex/config.toml`.
+For Grok use `.grok/config.toml` in the test project.
+
+```toml
+[mcp_servers.memora_demo]
+command = "C:/src/Memora-mcp/.venv/Scripts/python.exe"
+args = ["C:/src/Memora-mcp/server.py"]
+startup_timeout_sec = 60
+
+[mcp_servers.memora_demo.env]
+BRAIN_VAULT = "C:/src/Memora-mcp/demo-vault"
+```
+
+**Gemini CLI** uses `~/.gemini/settings.json`. Allow 60 seconds for a cold start on Windows.
+
+```json
+{
+  "mcpServers": {
+    "memora_demo": {
+      "command": "C:/src/Memora-mcp/.venv/Scripts/python.exe",
+      "args": ["C:/src/Memora-mcp/server.py"],
+      "env": {"BRAIN_VAULT": "C:/src/Memora-mcp/demo-vault"},
+      "timeout": 60000
+    }
+  }
+}
+```
+
+**Claude Code** can register a private project entry from PowerShell 7.3+ in the test folder.
+Remove it with `claude mcp remove memora_demo -s local`.
+
+```powershell
+$root = 'C:/src/Memora-mcp'
+$server = @{
+    type = 'stdio'
+    command = "$root/.venv/Scripts/python.exe"
+    args = @("$root/server.py")
+    env = @{ BRAIN_VAULT = "$root/demo-vault" }
+} | ConvertTo-Json -Depth 4 -Compress
+claude mcp add-json --scope local memora_demo $server
+```
+
+### Local compatibility checks
+
+| Windows CLI tested | Quick check | What the check shows | Full local test method |
+| --- | --- | --- | --- |
+| Codex 0.180.0 | `codex mcp get memora_demo` | Configuration | App server direct tool calls |
+| Claude Code 2.1.358 | `claude mcp get memora_demo` | Connection | Scripted local Messages responses |
+| Gemini CLI 0.74.1 | `gemini mcp list` | Connection | CLI replay of scripted function calls |
+| Grok Build 2.0.31 | `grok mcp list-tools memora_demo` | Tool names and arguments | Scripted local Responses API replies |
+
+In separate tests, all four CLIs discovered and called the real stdio tools against `demo-vault`.
+We waited for discovery, listed the AtendeFlow folder, fetched project context, searched for
+`stale confirmation` and read `01-Projects/AtendeFlow/Decisions.md` lines 8–11. Context, search
+and read returned `AMBER-ORCHID-731`. Each client received a tool error for `../requirements.txt`.
+These checks cover local tool execution. Live model selection of tools, answer quality, desktop
+and cloud integrations and remote OAuth require separate validation.
+
 ## Local index
 
 Run these commands from the project directory. The benchmark uses a separate temporary vault.
