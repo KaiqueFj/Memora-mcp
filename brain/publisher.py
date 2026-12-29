@@ -1,0 +1,225 @@
+"""One explicit, bounded reconciliation pass. No vault writes or directory scans."""
+import argparse
+from collections import Counter
+from contextlib import closing
+from hashlib import sha256
+import json
+import os
+import re
+from pathlib import Path
+import sqlite3
+import stat
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .cache import LockBusy, exclusive
+from .vault import MAX_FILE_BYTES, Vault
+
+MAX_BATCH = 524288
+MAX_NOTES = 32
+UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+
+
+def endpoint(url):
+    u = urlsplit(url)
+    if (not url.isascii() or "\\" in url or any(c.isspace() for c in url)
+            or not u.hostname or u.username is not None or u.query or u.fragment
+            or not (u.scheme == "https" or (u.scheme == "http" and u.hostname == "127.0.0.1"))):
+        raise ValueError("HTTPS required outside IPv4 loopback")
+    return u
+
+
+def approved(path, folder=False):
+    if not path and folder:
+        return ""
+    parts = Vault._parts(path)
+    if (len(path.encode()) > 512 or any(not c.isprintable() or c in '<>"|?*' for c in path)
+            or any(s.casefold().split(".")[0] in {"private", "credentials", "secrets"} for s in parts)
+            or (not folder and not path.casefold().endswith(".md"))):
+        raise ValueError("Invalid publication path")
+    return path + "/" if folder else path
+
+
+class Change(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    doc_id: str = Field(pattern=UUID_PATTERN)
+    revision: int = Field(ge=1, le=2**63-1)
+    path: str
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    body: str | None
+    modified: int = Field(default=0, ge=0, le=2**63-1)
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        approved(self.path)
+        if self.body is not None:
+            raw = self.body.encode()
+            if (len(raw) > MAX_FILE_BYTES or b"\0" in raw
+                    or sha256(raw).hexdigest() != self.version):
+                raise ValueError("Invalid content")
+        return self
+
+
+class Batch(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    batch_id: str = Field(pattern=UUID_PATTERN)
+    sequence: int = Field(ge=1, le=2**63-1)
+    changes: list[Change] = Field(max_length=2 * MAX_NOTES)
+
+    @model_validator(mode="after")
+    def unique(self):
+        if len({c.doc_id for c in self.changes}) != len(self.changes):
+            raise ValueError("Duplicate document")
+        return self
+
+
+def differences(vault, allow, manifest):
+    if not isinstance(allow, list) or len(allow) > MAX_NOTES or len(set(allow)) != len(allow):
+        raise ValueError("Explicit, unique file list required")
+    current = {}
+    for name in sorted(allow):
+        path = approved(name)
+        try:
+            resolved = vault._resolve(path)
+            if resolved.relative_to(vault.root).as_posix() != path:
+                raise ValueError("Use the canonical path")
+            if os.name == "nt":
+                for entry in (resolved, *resolved.parents):
+                    if entry == vault.root:
+                        break
+                    if entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN:
+                        raise ValueError("Hidden files cannot be published")
+            body, version, modified = vault._read(path)
+        except FileNotFoundError:
+            if not vault.root.is_dir():
+                raise
+            continue
+        if version != sha256(body.encode()).hexdigest():
+            body = "\ufeff" + body  # Preserve the exact Phase 2 byte hash.
+        current[path] = dict(body=body, version=version, modified=modified)
+
+    gone = set(manifest) - set(current)
+    new = set(current) - set(manifest)
+    old_hashes = Counter(row["version"] for row in manifest.values())
+    new_hashes = Counter(row["version"] for row in current.values())
+    renamed = {manifest[p]["version"]: p for p in gone
+               if old_hashes[manifest[p]["version"]] == new_hashes[manifest[p]["version"]] == 1}
+    updates = []
+    for path, data in current.items():
+        previous = renamed.get(data["version"]) if path in new else path
+        row = manifest.get(previous)
+        if row and previous == path and row["version"] == data["version"] and row["indexed"]:
+            continue
+        gone.discard(previous)
+        updates.append(Change(doc_id=row["doc_id"] if row else str(uuid4()),
+                              revision=row["revision"] + 1 if row else 1, path=path, **data))
+    return [Change(body=None, doc_id=manifest[p]["doc_id"], revision=manifest[p]["revision"] + 1,
+                   path=p, version=manifest[p]["version"]) for p in sorted(gone)] + updates
+
+
+def request(client, method, route, content=None):
+    for attempt in range(3):
+        try:
+            response = client.request(method, route, content=content)
+            if response.status_code not in (429, 502, 503, 504):
+                response.raise_for_status()
+                return response.json()
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+        if attempt < 2:
+            time.sleep(0.25 * 2**attempt)
+    raise RuntimeError("Retry limit reached")
+
+
+def resulting_manifest(previous, changes):
+    changed = {c.doc_id for c in changes}
+    result = {p: row for p, row in previous.items() if row["doc_id"] not in changed}
+    for c in changes:
+        if c.body is not None:
+            result[c.path] = dict(doc_id=c.doc_id, version=c.version, revision=c.revision, indexed=True)
+    return result
+
+
+def save_state(db, sequence, manifest, pending, expected):
+    # Commit separately before sending and after ACK. Never keep SQLite open for writes over HTTP.
+    with db:
+        result = db.execute("UPDATE publisher SET seq=?,manifest=?,pending=? WHERE id=1 AND pending IS ?",
+                            (sequence, json.dumps(manifest), pending, expected))
+        if result.rowcount != 1:
+            raise RuntimeError("Publisher state changed unexpectedly")
+
+
+def publish(root, allow, state, base, vault_id, token):
+    if endpoint(base).path or not token or not re.fullmatch(UUID_PATTERN, vault_id):
+        raise ValueError("Invalid service configuration")
+    vault = Vault(root)
+    state = state.resolve()
+    if state.is_relative_to(vault.root):
+        raise ValueError("Store publisher state outside the vault")
+    url = f"{base}/mcp/vaults/{vault_id}/"
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    with exclusive(state, wait=False), closing(sqlite3.connect(state)) as db, httpx.Client(
+            base_url=url, headers=headers, timeout=10, trust_env=False) as client:
+        db.execute("CREATE TABLE IF NOT EXISTS publisher (id INTEGER PRIMARY KEY, target, seq, manifest, pending)")
+        target = url + vault.vault_id
+        with db:
+            db.execute("INSERT OR IGNORE INTO publisher VALUES (1,?,0,'{}',NULL)", (target,))
+        bound, seq, manifest, pending = db.execute("SELECT target,seq,manifest,pending FROM publisher").fetchone()
+        if bound != target:
+            raise ValueError("Publisher state belongs to a different replica")
+        server = request(client, "GET", "manifest")
+        remote = server["documents"]
+        previous = json.loads(manifest)
+        old = Batch.model_validate_json(pending) if pending else None
+        recovered = old and server["sequence"] == old.sequence and server["last_batch"] == old.batch_id
+        if recovered:
+            previous = resulting_manifest(previous, old.changes)
+        elif server["sequence"] != seq and (remote or seq):
+            raise ValueError("Unexpected replica sequence")
+        # A missing derived section is repairable. Divergent source state needs operator review.
+        if previous != {p: dict(row, indexed=True) for p, row in remote.items()}:
+            raise ValueError("Replica manifest diverged")
+        changes = differences(vault, allow, remote)
+        if recovered and not changes:
+            save_state(db, old.sequence, previous, None, pending)
+            return dict(sequence=old.sequence, batch_id=old.batch_id)
+        batch = Batch(sequence=server["sequence"] + 1, batch_id=str(uuid4()), changes=changes)
+        # Never resend unapproved bytes. Reuse the pending key only for an identical scan.
+        if old and old.sequence == batch.sequence:
+            created = {c.path: c.doc_id for c in old.changes if c.revision == 1}
+            for change in changes:
+                if change.revision == 1 and change.path in created:
+                    change.doc_id = created[change.path]
+            if old.changes == changes:
+                batch = old
+        encoded = batch.model_dump_json().encode()
+        if len(encoded) > MAX_BATCH:
+            raise ValueError("Batch too large")
+        save_state(db, server["sequence"], previous, encoded, pending)
+        ack = request(client, "POST", "sync", encoded)
+        if ack != {"sequence": batch.sequence, "batch_id": batch.batch_id}:
+            raise ValueError("Invalid acknowledgement")
+        remote = resulting_manifest(remote, changes)
+        save_state(db, batch.sequence, remote, None, encoded)
+        return ack
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=Path)
+    parser.add_argument("allowlist", type=Path)
+    parser.add_argument("state", type=Path)
+    args = parser.parse_args()
+    try:
+        result = publish(args.root, json.loads(args.allowlist.read_text("utf8")), args.state,
+                         os.environ["MEMORA_BASE"], os.environ["MEMORA_VAULT"], os.environ["MEMORA_DEVICE"])
+        print("Acknowledged snapshot", result["sequence"])
+    except LockBusy:
+        raise SystemExit("Publisher busy. Retry after the current sync finishes.") from None
+    except Exception:
+        raise SystemExit("Sync failed. Check enrollment, scope, limits and replica state.") from None

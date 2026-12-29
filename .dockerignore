@@ -1,0 +1,7 @@
+**
+!requirements.txt
+!requirements-remote.txt
+!brain/
+!brain/*.py
+!migrations/
+!migrations/*.sql
