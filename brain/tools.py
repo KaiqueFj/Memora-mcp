@@ -40,9 +40,11 @@ def register(mcp, vault):
         )
 
     @mcp.tool(annotations=readonly)
-    async def read_note(path: str, start_line: int = 1, line_count: int = 80) -> dict:
-        """Read a bounded excerpt with source lines and version hash from an accessible Markdown note."""
-        return await to_thread(vault.read, path, start_line, line_count)
+    async def read_note(
+        path: str, start_line: int = 1, line_count: int = 80, char_offset: int = 0
+    ) -> dict:
+        """Read cited lines. Resume at next_line and next_char_offset with the same version."""
+        return await to_thread(vault.read, path, start_line, line_count, char_offset)
 
     @mcp.tool(annotations=readonly)
     async def get_project_context(

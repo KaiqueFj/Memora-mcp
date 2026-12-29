@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -25,11 +26,11 @@ def refresh(vault, db, state, force, context_project):
     manifest = vault.manifest()
     verify = set()
     if state and context_project and not full:
-        # A same-stat edit may have superseded a previously current checkpoint.
+        # Promotions and supersessions both affect conflicts, even with identical stamps.
         verify = {
             row[0]
             for row in db.execute(
-                "SELECT path FROM notes WHERE project=? AND checkpoint!=''",
+                "SELECT path FROM notes WHERE kind='checkpoint' AND project IN (?, '')",
                 (context_project,),
             )
         }
@@ -150,8 +151,11 @@ def run(
     if not 1 <= limit <= 20 or not 0 <= offset <= 1000000:
         raise ValueError("Invalid pagination")
     if folder:
-        folder = vault._resolve(folder, directory=True).relative_to(vault.root).as_posix() + "/"
-    terms = search_terms(query, context)
+        try:
+            folder = vault._resolve(folder, directory=True).relative_to(vault.root).as_posix() + "/"
+        except FileNotFoundError:
+            folder += "/"  # Valid but absent folder matches no manifest paths.
+    terms, identifier = search_terms(query, context, project, tag, note_type)
 
     def retrieve(db, state):
         stats = refresh(vault, db, state, force, project.casefold() if context else "")
@@ -169,6 +173,10 @@ def run(
         if terms:
             filters.append("chunks MATCH ?")
             args.append(" OR ".join(f'"{word}"' for word in terms))
+        if identifier:
+            exact = re.compile(r"(?<![\w-])" + re.escape(identifier) + r"(?![\w-])", re.I)
+            db.create_function("exact_id", 1, lambda text: bool(exact.search(text)))
+            filters.append("exact_id(title || ' ' || heading || ' ' || body)")
         for col, value in (("project", project), ("kind", note_type)):
             if value:
                 filters.append(col + "=?")
@@ -249,7 +257,7 @@ def run(
                 method = "hybrid-e5"
         return dict(
             stats,
-            query=query[:300],
+            query=query,
             method=method,
             source="index",
             checkpoint_conflict=conflict if context else None,

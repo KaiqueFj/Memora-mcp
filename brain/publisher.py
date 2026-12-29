@@ -6,7 +6,6 @@ import os
 import re
 import sqlite3
 import ssl
-import stat
 import time
 from collections import Counter
 from contextlib import closing
@@ -20,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .cache import LockBusy, exclusive
 from .markdown import parse
-from .vault import MAX_FILE_BYTES, Vault
+from .vault import MAX_FILE_BYTES, HiddenPath, Vault
 
 MAX_BATCH = 524288
 MAX_SOURCE = 524288
@@ -53,11 +52,10 @@ def tls_context():
 def approved(path, folder=False):
     if not path and folder:
         return ""
-    parts = Vault._parts(path)
+    Vault._parts(path)
     if (
         len(path.encode()) > 512
         or any(not c.isprintable() or c in '<>"|?*' for c in path)
-        or any(s.casefold().split(".")[0] in {"private", "credentials", "secrets"} for s in parts)
         or (not folder and not path.casefold().endswith(".md"))
     ):
         raise ValueError("Invalid publication path")
@@ -115,24 +113,25 @@ def differences(vault, allow, manifest):
     if not isinstance(allow, list) or len(allow) > MAX_NOTES or len(set(allow)) != len(allow):
         raise ValueError("Explicit, unique file list required")
     current = {}
+    missing = set()
     size = 0
     for name in sorted(allow):
         path = approved(name)
         try:
             resolved = vault._resolve(path)
-            if resolved.relative_to(vault.root).as_posix() != path:
-                raise ValueError("Use the canonical path")
-            if os.name == "nt":
-                for entry in (resolved, *resolved.parents):
-                    if entry == vault.root:
-                        break
-                    if entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN:
-                        raise ValueError("Hidden files cannot be published")
-            body, version, modified = vault._read(path)
-        except FileNotFoundError:
-            if not vault.root.is_dir():
-                raise
+        except HiddenPath:
+            # A positive exclusion withdraws the old copy without reading its bytes.
             continue
+        except FileNotFoundError as exc:
+            source = vault.root / path
+            if exc.filename != str(source):
+                raise
+            source.parent.stat()  # Missing storage is not evidence of a deletion.
+            missing.add(path)
+            continue
+        if resolved.relative_to(vault.root).as_posix() != path:
+            raise ValueError("Use the canonical path")
+        body, version, modified = vault._read(path)
         size += len(body.encode())
         if size > MAX_SOURCE:
             raise ValueError("Vault exceeds source limit")
@@ -141,6 +140,10 @@ def differences(vault, allow, manifest):
         current[path] = dict(body=body, version=version, modified=modified)
 
     gone = set(manifest) - set(current)
+    # A retry after an acknowledged deletion can still list the absent leaf.
+    # Never infer bulk removal or replace published notes with misspelled paths.
+    if len(missing & gone) > 1 or (gone and missing - manifest.keys()):
+        raise OSError("Review missing files and update the allowlist")
     new = set(current) - set(manifest)
     old_hashes = Counter(row["version"] for row in manifest.values())
     new_hashes = Counter(row["version"] for row in current.values())
@@ -351,6 +354,10 @@ if __name__ == "__main__":
     except httpx.TransportError:
         raise SystemExit(
             "Sync interrupted. Retry with the same state after checking service availability."
+        ) from None
+    except OSError:
+        raise SystemExit(
+            "Storage unavailable or ambiguous deletion. Check mounts and review the allowlist before retrying."
         ) from None
     except Exception:
         raise SystemExit(

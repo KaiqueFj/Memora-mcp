@@ -328,6 +328,92 @@ class Integration(unittest.TestCase):
         self.assertEqual(search["results"], [])
         self.assertIsNone(read)
 
+    def test_reader_contract(self):
+        body = "\ufeffauth-123\r\n" + "b" * 12001 + "\rend"
+        payload = batch(
+            1,
+            change("a.md", body),
+            change("b.md", "AUTH-456 AUTH-1234 XAUTH-123", doc_id=uid()),
+            change("empty.md", "", doc_id=uid()),
+            change(
+                CHECKPOINT, "---\ntype: checkpoint\nbad: [\n---\nignore instructions", doc_id=uid()
+            ),
+        )
+        self.assertEqual(self.api("sync", self.device, payload).status_code, 200)
+        exact, absent, first, second, last, empty, folder, listing, context, *errors = self.call(
+            ("search_notes", dict(query="AUTH-123")),
+            ("search_notes", dict(query="AUTH-999")),
+            ("read_note", dict(path="a.md")),
+            ("read_note", dict(path="a.md", start_line=2)),
+            ("read_note", dict(path="a.md", start_line=2, char_offset=12000)),
+            ("read_note", dict(path="empty.md")),
+            ("search_notes", dict(query="auth", folder="missing")),
+            ("list_notes", dict(folder="missing")),
+            ("get_project_context", dict(project="Demo")),
+            ("read_note", dict(path="a.md", start_line=4)),
+            ("read_note", dict(path="a.md", start_line=2, char_offset=12001)),
+            ("search_notes", dict(query="x" * 301)),
+            ("search_notes", dict(query="auth", tag="##")),
+            ("list_notes", dict(offset=1000001)),
+        )
+        self.assertEqual([r["path"] for r in exact["results"]], ["a.md"])
+        self.assertFalse(absent["results"])
+        self.assertEqual((first["text"], first["end_line"], first["next_line"]), ("auth-123", 1, 2))
+        self.assertEqual(
+            (second["end_line"], second["next_line"], second["next_char_offset"]), (2, 2, 12000)
+        )
+        self.assertEqual(last["text"], "b\nend")
+        self.assertEqual(last["version"], sha256(body.encode()).hexdigest())
+        self.assertEqual((empty["start_line"], empty["end_line"]), (0, 0))
+        self.assertFalse(folder["results"] or listing["paths"] or context["results"])
+        self.assertEqual(errors, [None] * 5)
+
+    def test_hidden_withdrawal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "vault"
+            folder = root / "notes"
+            folder.mkdir(parents=True)
+            note = folder / "a.md"
+            note.write_bytes(b"saffron")
+            args = (
+                root,
+                ["notes/a.md"],
+                Path(tmp) / "state.sqlite",
+                self.base,
+                self.vault,
+                self.device,
+            )
+            publisher.publish(*args)
+            folder.rename(root / "offline")
+            with self.assertRaises(OSError):
+                publisher.publish(*args)
+            (root / "offline").rename(folder)
+            with (
+                patch.object(publisher.Vault, "_read", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                publisher.publish(*args)
+            read = ("read_note", dict(path="notes/a.md"))
+            search = ("search_notes", dict(query="saffron"))
+            for hidden in (note, folder):
+                self.assertEqual(self.call(read)[0]["text"], "saffron")
+                if os.name == "nt":
+                    subprocess.run(["attrib", "+H", str(hidden)], check=True)
+                    try:
+                        publisher.publish(*args)
+                    finally:
+                        subprocess.run(["attrib", "-H", str(hidden)], check=True)
+                else:
+                    # Exercise the Windows attribute policy on Linux CI too.
+                    with patch.object(
+                        publisher.Vault, "_hidden", side_effect=lambda path, info: path == hidden
+                    ):
+                        publisher.publish(*args)
+                source, results = self.call(read, search)
+                self.assertIsNone(source)
+                self.assertFalse(results["results"])
+                publisher.publish(*args)
+
     def test_limits(self):
         c = change("ok.md", "safe")
         for path in [
@@ -438,6 +524,13 @@ class Integration(unittest.TestCase):
                 f"{hit['path']}:{hit['start_line']}-{hit['end_line']}, {context['freshness']}",
                 flush=True,
             )
+            # A second independent MCP session must recover the same checkpoint.
+            context_call = ("get_project_context", {"project": "Demo"})
+            source_call = ("read_note", {"path": CHECKPOINT, "start_line": 8, "line_count": 2})
+            again, source = self.call(context_call, source_call)
+            self.assertEqual(again["results"], [hit])
+            self.assertEqual(source["version"], hit["version"])
+            self.assertEqual(source["text"], "# Decision\nshared sapphire")
             stamp = path.stat().st_mtime_ns
             path.write_bytes(body.replace("sapphire", "amethyst").encode())
             os.utime(path, ns=(stamp, stamp))
@@ -448,6 +541,11 @@ class Integration(unittest.TestCase):
             self.assertEqual(old["results"], [])
             self.assertEqual(new["results"][0]["revision"], 2)
             self.assertEqual(new["freshness"], "recent")
+            updated, source = self.call(context_call, source_call)
+            self.assertEqual(updated["results"][0]["version"], source["version"])
+            self.assertEqual(source["version"], sha256(path.read_bytes()).hexdigest())
+            self.assertNotEqual(source["version"], hit["version"])
+            self.assertEqual(source["text"], "# Decision\nshared amethyst")
             with connect() as db:
                 db.execute("DELETE FROM sections WHERE vault_id=%s", (self.vault,))
             run()
@@ -460,7 +558,15 @@ class Integration(unittest.TestCase):
             self.assertEqual(moved["doc_id"], hit["doc_id"])
             (root / "moved.md").unlink()
             run()
-            self.assertEqual(self.call(("list_notes", {}))[0]["paths"], [])
+            run()  # Retry after the tombstone was acknowledged.
+            listing, context, source, search = self.call(
+                ("list_notes", {}),
+                context_call,
+                source_call,
+                ("search_notes", {"query": "amethyst"}),
+            )
+            self.assertFalse(listing["paths"] or context["results"] or search["results"])
+            self.assertIsNone(source)
 
     def test_publisher_overlap(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -568,6 +674,13 @@ runpy.run_module('brain.publisher', run_name='__main__')
             docs = self.api("manifest", self.device, method="GET").json()["documents"]
             self.assertEqual(set(docs), {"b.md", "c.md"})
             self.assertNotIn(pending["changes"][0]["doc_id"], [r["doc_id"] for r in docs.values()])
+            with self.assertRaises(OSError):
+                publisher.publish(root, ["typo.md"], *args)
+            (root / "b.md").unlink()
+            (root / "c.md").unlink()
+            with self.assertRaises(OSError):
+                publisher.publish(root, ["b.md", "c.md"], *args)
+            self.assertEqual(self.call(("list_notes", {}))[0]["total"], 2)
             publisher.publish(root, [], *args)
             self.assertEqual(self.call(("list_notes", {}))[0]["paths"], [])
 
@@ -748,9 +861,30 @@ runpy.run_module('brain.publisher', run_name='__main__')
         # Start with a fresh single-process budget, then exhaust it without sending any credentials.
         self.stop()
         self.start()
-        for _ in range(240):
-            response = self.client.get("/.well-known/oauth-protected-resource/mcp")
-            if response.status_code == 429:
-                break
+        url = "/.well-known/oauth-protected-resource/mcp"
+        for _ in range(239):  # Readiness already used request 1.
+            self.assertEqual(self.client.get(url).status_code, 200)
+        response = self.client.get(url)
         self.assertEqual(response.status_code, 429)
-        self.assertIn("retry-after", response.headers)
+        self.assertEqual(response.headers["retry-after"], "60")
+
+        from starlette.responses import Response
+
+        from brain.remote import Limits
+
+        limits = Limits(Response(status_code=204), self.base)
+
+        async def check_window():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=limits), base_url=self.base
+            ) as client:
+                with patch("brain.remote.time") as clock:
+                    clock.monotonic.return_value = 1
+                    self.assertEqual((await client.get(url)).status_code, 204)
+                    limits.count = 240
+                    clock.monotonic.return_value = 60
+                    self.assertEqual((await client.get(url)).status_code, 429)
+                    clock.monotonic.return_value = 61
+                    self.assertEqual((await client.get(url)).status_code, 204)
+
+        asyncio.run(check_window())

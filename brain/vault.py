@@ -54,10 +54,13 @@ def _stamp(path, info):
     return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{change}"
 
 
+class HiddenPath(ValueError):
+    """A Windows hidden attribute below the vault root excludes this path."""
+
+
 class Vault:
     def __init__(self, root: Path):
-        if self._is_link(root):
-            raise ValueError("Linked vault root")
+        self._check_path(root, root=True)
         self.root = root.resolve(strict=True)
         self.vault_id = hashlib.sha256(str(self.root).encode()).hexdigest()
         self.index = index.location(self.vault_id)
@@ -78,28 +81,37 @@ class Vault:
             or s in {".", ".."}
             or s.startswith(".")
             or s.casefold() in EXCLUDED
+            or s.split(".", 1)[0].casefold() in {"private", "credentials", "secrets"}
             for s in parts
         ):
             raise ValueError("Path is outside the permitted vault scope")
         return tuple(parts)
 
     @staticmethod
-    def _is_link(path: Path) -> bool:
+    def _hidden(path, info):
+        return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN)
+
+    @classmethod
+    def _check_path(cls, path, *, root=False):
         info = path.lstat()
-        return stat.S_ISLNK(info.st_mode) or bool(
-            getattr(info, "st_file_attributes", 0)
-            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        )
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("Links and junctions are not allowed")
+        if cls._hidden(path, info):
+            if root:
+                raise ValueError("Hidden vault root")
+            raise HiddenPath("Hidden path")
+        return info
 
     def _resolve(self, relative: str, *, directory: bool = False) -> Path:
-        if self._is_link(self.root):
-            raise ValueError("Linked vault root")
+        self._check_path(self.root, root=True)
         parts = self._parts(relative)
         current = self.root
         for part in parts:
             current = current / part
-            if self._is_link(current):
-                raise ValueError("Links and junctions are not allowed")
+            self._check_path(current)
         resolved = current.resolve(strict=True)
         if not resolved.is_relative_to(self.root):
             raise ValueError("Path is outside the permitted vault")
@@ -123,9 +135,11 @@ class Vault:
         return data.decode("utf-8-sig"), hashlib.sha256(data).hexdigest(), info.st_mtime_ns
 
     def manifest(self, folder: str = "") -> dict[str, str]:
-        if self._is_link(self.root):
-            raise ValueError("Linked vault root")
-        base = self._resolve(folder, directory=True) if folder else self.root
+        self._check_path(self.root, root=True)
+        try:
+            base = self._resolve(folder, directory=True) if folder else self.root
+        except FileNotFoundError:
+            return {}
         found = {}
         for parent, dirs, files in os.walk(base, followlinks=False):
             parent_path = Path(parent)
@@ -134,8 +148,8 @@ class Vault:
                 child = parent_path / name
                 try:
                     self._parts(child.relative_to(self.root).as_posix())
-                    if not self._is_link(child):
-                        safe_dirs.append(name)
+                    self._check_path(child)
+                    safe_dirs.append(name)
                 except (ValueError, OSError):
                     continue
             dirs[:] = safe_dirs
@@ -145,12 +159,10 @@ class Vault:
                 relative = (parent_path / name).relative_to(self.root).as_posix()
                 try:
                     self._parts(relative)
-                    info = (parent_path / name).lstat()
+                    info = self._check_path(parent_path / name)
                     if (
                         stat.S_ISREG(info.st_mode)
                         and info.st_nlink == 1
-                        and not getattr(info, "st_file_attributes", 0)
-                        & stat.FILE_ATTRIBUTE_REPARSE_POINT
                         and info.st_size <= MAX_FILE_BYTES
                     ):
                         try:
@@ -168,14 +180,16 @@ class Vault:
     def identity(self, path: str) -> dict:
         return dict(workspace_id="local", vault_id=self.vault_id, path=path)
 
-    def read(self, relative: str, start_line: int = 1, line_count: int = 80) -> dict:
+    def read(
+        self, relative: str, start_line: int = 1, line_count: int = 80, char_offset: int = 0
+    ) -> dict:
         if start_line < 1 or not 1 <= line_count <= 200:
             raise ValueError("Invalid line range")
         text, checksum, _ = self._read(relative)
-        return excerpt(self.identity(relative), text, checksum, start_line, line_count)
+        return excerpt(self.identity(relative), text, checksum, start_line, line_count, char_offset)
 
     def listing(self, folder, limit, offset):
-        if offset < 0 or not 1 <= limit <= 100:
+        if not 0 <= offset <= 1000000 or not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100")
         paths = self.paths(folder)
         return {

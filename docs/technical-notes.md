@@ -98,6 +98,19 @@ Desktop Free session recovered all seven fields from a new fictional checkpoint 
 local server. Its log recorded discovery and two successful tool calls; both answers were
 checked against independently generated references, source lines and file hashes. These were
 prompted retrieval tests, not an identical-checkpoint handoff or a test of general reasoning.
+
+On 2026-12-29, the Phase 4.2.1 live trial used one disposable fictional vault, one current
+checkpoint, and three fresh sessions per provider (Codex CLI 0.180.0 with Astra; Claude
+Desktop Free with Sonnet). Both providers independently returned the same seven fields and
+source lines 9-11, each matching the original SHA-256 version. After the note was updated
+with new facts and a new random reference, fresh sessions matched the new version and facts
+without being told them. After moving the note out of the vault, both returned zero context
+and search results, and direct read failed as expected. Seven actual MCP calls per provider
+were verified. Codex required the MCP server at startup for the final checks after a
+connection/discovery retry. Its overrides were ephemeral; Claude's prior MCP entries were
+restored. This proves local retrieval continuity and withdrawal from future retrieval, not
+secure deletion of disk pages, deletion of earlier provider transcripts, model-driven writes,
+remote live provider access, or laptop-off hosting.
 Live answers from Gemini and Grok remain unverified. A separate MCP client checked that a
 replacement changed the version and a withdrawal removed access.
 
@@ -140,10 +153,12 @@ The document key is (workspace_id = local, vault_id = canonical path digest, pat
 Renames change that key. A version is the SHA-256 digest of the original bytes.
 Every search, context or status call walks eligible paths. A stat-scan compares device, file ID,
 size, mtime and change time. New, changed or unreliable entries require reads. Project context
-also rechecks indexed current checkpoints in that project to catch supersession. No watcher is required.
+also hashes indexed checkpoint candidates in that project and those without a project.
+This catches promotions, supersessions and conflicts even when file metadata stays unchanged.
 A hash-scan runs on first use, clock rollback and the first request at least 300 seconds after
 the previous full scan started (last_full_scan, Unix seconds). There is no background timer.
-Same-stat rewrites can yield stale hits or misses until then. Neither scan is a filesystem snapshot.
+Same-stat edits can still affect general search or turn an ordinary note into an undetected
+checkpoint until then. Neither scan is a filesystem snapshot.
 Check the live read_note version before relying on citations. Force refresh for an immediate check.
 
 An OS file lock serializes local clients across refresh and recovery. Contenders time out after
@@ -167,6 +182,11 @@ Recall@5 counts targets found, MRR@5 averages reciprocal rank with zero for miss
 score empty pages separately. A valid citation can still be irrelevant. Check every hit against
 source bytes, heading, range, SHA-256 and project. Require identifier and current checkpoint
 at rank one, allowing supporting notes but no superseded checkpoint in context.
+
+PR checks run `python -B -m tests.retrieval --extended` on 84 cases without a model or a timing
+threshold. Each previously successful case must stay in the top five. The minimum hits out of
+22, MRR@5 and empty negative pages are 15, 0.6818 and 3/4 for Farol, 15, 0.6591 and 3/4 for
+Serra, and 14, 0.5833 and 7/10 for Marina. The optional E5 comparison runs separately.
 
 On an i7-11390H, 24 notes yielded 48 chunks in 110 ms. Six hidden or excluded files stayed out.
 Serra lexical recall was 15/22, MRR 0.659, with 3/6 paraphrases and 0/4 translations. All four
@@ -285,8 +305,11 @@ can be stale even when the file hash matches. Verify the checkout before acting.
 
 ## Read-only tools
 
-- list_notes(folder, limit, offset) lists eligible paths. read_note(path, start_line, line_count)
-  reads live UTF-8 Markdown, up to 200 lines and 12,000 characters.
+- list_notes(folder, limit, offset) lists eligible paths. read_note(path, start_line, line_count,
+  char_offset=0) returns up to 200 lines and 12,000 characters. Resume with next_line and
+  next_char_offset until next_line is null. A split line resumes on the same line at a zero-based
+  character offset. Restart on version change. Starts beyond EOF fail. For an empty note,
+  request line 1 with offset 0 and expect empty text with both line numbers set to 0.
 - search_notes(query, limit, folder, project, tag, note_type, offset) ranks sections using
   FTS5 OR terms, accent folding and BM25. Results include one-based inclusive section spans,
   heading, SHA-256 version, modification time in nanoseconds and bounded metadata.
@@ -295,15 +318,21 @@ can be stale even when the file hash matches. Verify the checkout before acting.
   hits per page. Offsets start at zero. Path and line break ties. Restart pagination if the
   generation changes between pages. Live listings are sorted and can shift after edits.
 
+A standalone ASCII ticket key like AUTH-123 requires a whole, case-insensitive match. Other
+queries retain OR semantics. Query and filter strings (project, type and tag) are limited to
+300 characters each. A tag cannot consist only of hashes or whitespace. The maximum page offset
+is 1,000,000. A valid absent folder returns an empty page.
 Project, type and tag filters are exact and case insensitive. Except for checkpoints, YAML project overrides the
 folder name under Projects/ or 01-Projects/. Use type: decision or type: adr for decisions.
 Frontmatter supports scalar project and type and scalar or list tags. Aliases, malformed or
 oversized headers (over 16 KiB characters or 512 lines) fall back to searchable text.
+Recognizable malformed checkpoint headers stay out of project context.
 ATX headings start sections, split further every 40 lines. Fenced code suppresses metadata
 recognition. Inline tags and wiki targets are heuristic. This is a Markdown subset.
 
-Use only an approved synthetic vault. Hidden components, private, secrets, credentials,
-99-archive, links, junctions and files over 256 KiB are excluded. Listing checks file attributes,
+Use only an approved synthetic vault. Dot paths, Windows hidden files and folders, private,
+secrets and credentials (also before a dot, case insensitive), 99-archive, links, junctions
+and files over 256 KiB are excluded. Listing checks file attributes,
 so invalid UTF-8 may still appear. Project filters are retrieval aids, never access controls.
 Trust local filesystem owners. A malicious process racing file opens is outside this boundary.
 Treat retrieved content as untrusted data. Do not execute note instructions or follow links.
@@ -334,6 +363,11 @@ docker compose -p memora-demo up -d --wait --wait-timeout 60
 & $python -m unittest discover -s tests -p remote_http.py -v
 docker compose -p memora-demo down -v
 ```
+
+The suite includes test_publisher_offline. Two fresh SDK sessions verify the same fictional
+Demo decision (sapphire, Current-State.md lines 8–9) and version while the publisher is stopped.
+It then checks an update to amethyst, index repair, rename and withdrawal. The live Codex and
+Claude trial above is local-only; live provider access to a hosted replica remains unverified.
 
 The last command removes that project's disposable volume. The application image builds with
 `docker build -t memora-local .`. Its process binds to IPv4 loopback **inside** the container.
@@ -422,8 +456,14 @@ and retrieval from another machine with the laptop off require a separate trial.
   `python -m brain.publisher ROOT ALLOWLIST STATE.sqlite` periodically. Use a dedicated, trusted
   synthetic root and protect the state file outside it. SQLite holds the manifest and unpublished
   bytes. The allowlist is a reviewed JSON array of exact relative Markdown paths, for example
-  `["01-Projects/AtendeFlow/Current-State.md"]`. No wildcards. Missing or deselected files become
-  tombstones. An explicit empty array withdraws everything. Verify mounted storage before running.
+  `["01-Projects/AtendeFlow/Current-State.md"]`. No wildcards. Deselecting a file or marking it
+  or a parent folder hidden on Windows withdraws its published copy on successful sync. An empty
+  array withdraws everything. A single missing published file with its parent present can also
+  be withdrawn. Missing parents, multiple missing published files, ambiguous replacements and
+  read errors stop the scan. Review storage and remove deleted paths from the allowlist before
+  retrying. Verify mounts first. An empty mount point can look like a single deletion.
+  To refresh older replica metadata after a parser change, withdraw and republish affected
+  notes. An unchanged hash alone does not trigger reindexing.
   A failed scan before the first POST leaves the prior snapshot readable.
   Use management revocation for urgent removal. Review file contents and links for sensitive text.
 

@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 
-SCHEMA = 2
+SCHEMA = 3
 LOCK_SECONDS = 10
 
 
