@@ -5,9 +5,10 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from brain.handoff import checkpoint
+from brain.hybrid import Hybrid, load
 from brain.index import RECONCILE_SECONDS
 from brain.vault import MAX_FILE_BYTES, Vault
 
@@ -21,6 +22,80 @@ class IndexTest(unittest.TestCase):
         self.v = Vault(root)
         self.v.index = root.parent / "test.db"
         self.p = root / "One.md"
+
+    def test_hybrid_scope_and_lifecycle(self):
+        folder = self.v.root / "Projects" / "Port"
+        folder.mkdir(parents=True)
+        target = folder / "a.md"
+        target.write_bytes(b"pier")
+        other = folder / "b.md"
+        other.write_bytes(b"shore")
+        self.p.write_bytes(b"pier")
+        (folder / "old.md").write_bytes(b"---\ntype: checkpoint\nproject: Port\n---\npier")
+        calls = []
+
+        class Query:
+            def __matmul__(self, score):
+                return score
+
+        def encode(text):
+            calls.append(text)
+            if text.startswith("query: "):
+                return Query()
+            return {"passage: pier": 0.91, "passage: tie": 0.90}.get(text, 0.7)
+
+        query = "boat berth"
+        self.v.hybrid = Hybrid(encode)
+        self.v.context("Port", query)
+        self.v.search(query)
+        self.v.search("boat 123", project="Port")
+        for options in (
+            dict(limit=2),
+            dict(offset=1),
+            dict(folder="Projects"),
+            dict(tag="a"),
+            dict(note_type="adr"),
+        ):
+            self.v.search(query, project="Port", **options)
+        self.assertEqual(calls, [])
+
+        def search():
+            return self.v.search(query, project="Port")["results"]
+
+        self.assertEqual([h["path"] for h in search()], ["Projects/Port/a.md"])
+        self.assertEqual(calls, ["query: boat berth", "passage: pier", "passage: shore"])
+        self.assertEqual(len(search()), 1)
+        self.assertEqual(len(calls), 4)
+        other.write_bytes(b"tie")
+        self.assertFalse(search())
+        other.write_bytes(b"shore")
+        target.write_bytes(b"closed")
+        self.assertFalse(search())
+        target.write_bytes(b"pier")
+        target.rename(folder / "c.md")
+        self.assertEqual(search()[0]["path"], "Projects/Port/c.md")
+        with patch.object(self.v, "read", side_effect=FileNotFoundError):
+            self.assertFalse(search())
+        (folder / "c.md").unlink()
+        self.assertFalse(search())
+
+    def test_hybrid_bounds_and_failure(self):
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            load(self.v.root)
+        folder = self.v.root / "Projects" / "Port"
+        folder.mkdir(parents=True)
+        note = folder / "note.md"
+        encode = Mock(side_effect=RuntimeError)
+        self.v.hybrid = Hybrid(encode)
+        for body in ("# OK\n#" + "x" * 1201 + "\n# End", "# Heading\n" * 65):
+            note.write_text(body, encoding="utf-8")
+            self.v.search("boat berth", project="Port")
+        encode.assert_not_called()
+        note.write_bytes(b"# Dock\n# Pier")
+        page = self.v.search("boat dock", project="Port")
+        encode.assert_called_once()
+        self.assertEqual(page["method"], "keyword-fts5")
+        self.assertEqual(len(page["results"]), 1)
 
     def test_lifecycle(self):
         self.assertEqual(self.v.status()["notes"], 0)

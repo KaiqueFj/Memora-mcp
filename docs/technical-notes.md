@@ -181,6 +181,45 @@ Keep lexical retrieval as the default. For a new trial, freeze fresh held-out ca
 scoring, require at least two extra semantic hits per ten with no lost exact or current hits,
 no new negative failures, verified citations, zero scope leaks and warm p95 below 500 ms.
 
+### Optional offline hybrid search
+
+Local stdio can append one E5 result to a short keyword page. SQLite remains authoritative.
+There is no model download at startup, persistent vector index or change to remote search.
+To try it with synthetic data, use a separate Python 3.11 environment with the normal
+requirements. Download only `tokenizer.json` and `model_qint8_avx512_vnni.onnx` from the
+[pinned E5 ONNX directory](https://huggingface.co/intfloat/multilingual-e5-small/tree/ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3/onnx)
+into a directory outside the vault and checkout (135.4 MB total). The loader verifies
+both sizes and SHA-256 hashes before parsing. Missing or changed files block opt-in startup.
+
+```powershell
+python -m pip install --only-binary=:all: numpy==1.26.4 tokenizers==0.21.4 onnxruntime==1.22.1
+python -B -m tests.retrieval --hybrid C:\models\memora-e5
+```
+
+For interactive use, set `MEMORA_E5_DIR` to that directory in the local MCP server's
+process environment and restart it. Remove the variable and restart for keyword-only
+search. Ask `search_notes` with an explicit project, default first page of five and no
+other filters. Context, single-word queries, queries with digits or over 300 characters,
+and full pages stay lexical. The optional path needs 2–64 non-checkpoint chunks of at
+most 1,200 characters each. Inference uses two CPU threads and up to 512 tokens per input.
+Only one project's passage vectors are cached in memory, keyed by vault, project, path,
+start line and version. A project switch can repeat cold work under the index lock.
+
+A unique best passage needs cosine ≥0.835 and a lead ≥0.015 over the runner-up.
+The server rechecks the source version and text before appending. A duplicate,
+ambiguous result or inference failure leaves keyword results intact. The response
+reports `hybrid-e5` only when the last result was added. Verify it with `read_note`.
+
+The comparison adds Marina to the original projects (84 queries, 36 notes, 72 chunks).
+We chose thresholds on Farol and kept Marina separate for the new gate. Each project
+gets one unjudged warm-up before hybrid scoring. On this Windows laptop, Marina recall
+rose from 14/22 to 16/22, MRR from 0.583 to 0.652, semantic hits from 2/10 to 4/10
+and translations from 0/4 to 1/4. Keyword order, IDs, current checkpoints, scope and
+source checks passed. Both modes left 7/10 negatives empty. Refunds, luggage insurance
+and towel rentals still returned keyword noise. Warm median/p95 went from 68/84 ms
+to 79/93 ms. Model load took 5.03 s, first project queries 0.45–0.51 s and the full
+comparison peaked at 668 MiB. These small synthetic results support an opt-in trial only.
+
 ## Project checkpoints
 
 Review every field and manually save only in the synthetic vault under `01-Projects/<project>/Current-State.md`.
