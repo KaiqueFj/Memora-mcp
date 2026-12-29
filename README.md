@@ -14,7 +14,8 @@ Memora connects your Obsidian vault to AI assistants through MCP. The idea is si
 - Search and read notes directly from an Obsidian vault
 - Retrieve project decisions and technical context
 - Filter notes by project, type and tags
-- Keep the search index updated as notes change
+- Refresh changed notes and periodically recheck file contents
+- Resume a project from a reviewed [Markdown checkpoint](docs/technical-notes.md#project-checkpoints)
 - Return relevant passages with their original sources
 - Run locally with read-only access to notes
 

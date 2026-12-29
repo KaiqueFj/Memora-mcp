@@ -1,4 +1,5 @@
 """Run with python -m tests.benchmark from the repository root."""
+import math
 import statistics
 import tempfile
 import time
@@ -14,10 +15,19 @@ with tempfile.TemporaryDirectory() as temp:
     vault = Vault(root)
     vault.index = root.parent / "bench.db"
     start = time.perf_counter()
-    print(vault.status()["chunks"], "chunks, build ms", round((time.perf_counter()-start)*1000))
+    status = vault.status()
+    build = round((time.perf_counter()-start)*1000)
+    assert (status["notes"], status["chunks"], status["health"]) == (500, 1000, "ok")
+    print(status["chunks"], "chunks, build ms", build)
     samples = []
     for word in ["booking", "confirmacao"] * 5:
         start = time.perf_counter()
-        assert len(vault.search(word)["results"]) == 5
-        samples.append(round((time.perf_counter()-start)*1000))
-    print("warm ms", samples, "median", statistics.median(samples))
+        page = vault.search(word)
+        elapsed = round((time.perf_counter()-start)*1000)
+        assert len(page["results"]) == 5 and page["has_more"] and page["hashed"] == 0
+        expected = "booking confirmation" if word == "booking" else "confirmação"
+        assert all(expected in hit["excerpt"] for hit in page["results"])
+        assert page["generation"] == status["generation"]
+        samples.append(elapsed)
+    print("warm ms", samples, "p50", statistics.median(samples),
+          "p95", sorted(samples)[math.ceil(.95 * len(samples)) - 1])
