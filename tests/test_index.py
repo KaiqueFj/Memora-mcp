@@ -1,15 +1,15 @@
 import os
 import sqlite3
-import time
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from brain.vault import Vault, MAX_FILE_BYTES
-from brain.index import RECONCILE_SECONDS
 from brain.handoff import checkpoint
+from brain.index import RECONCILE_SECONDS
+from brain.vault import MAX_FILE_BYTES, Vault
 
 
 class IndexTest(unittest.TestCase):
@@ -82,7 +82,7 @@ class IndexTest(unittest.TestCase):
         page = self.v.search("original")
         self.assertTrue(page["recovered"])
         self.assertEqual(len(list(self.v.index.parent.glob("test.db.corrupt-*"))), 1)
-        hit, = page["results"]
+        (hit,) = page["results"]
         self.assertEqual(hit["workspace_id"], "local")
         self.assertEqual(hit["vault_id"], self.v.read("One.md")["vault_id"])
         with sqlite3.connect(self.v.index) as db:
@@ -134,8 +134,10 @@ class IndexTest(unittest.TestCase):
     def test_checkpoint_scope_and_supersession(self, _stamp):
         folder = self.v.root / "Projects" / "Demo"
         folder.mkdir(parents=True)
-        header = ("---\nschema: memora-checkpoint/v1\nproject: Demo\ntype: checkpoint\n"
-                  "timestamp: 2026-01-01T00:00:00Z\nstatus: current\n---\n")
+        header = (
+            "---\nschema: memora-checkpoint/v1\nproject: Demo\ntype: checkpoint\n"
+            "timestamp: 2026-01-01T00:00:00Z\nstatus: current\n---\n"
+        )
         old = folder / "Old.md"
         old.write_text(header + "obsolete")
         self.assertTrue(self.v.context("demo")["results"])
@@ -147,7 +149,7 @@ class IndexTest(unittest.TestCase):
         old.write_text(header.replace("current", "superseded") + "obsolete")
         (folder / "Invalid.md").write_text(header.replace("2026-", "bad-") + "invalid")
         (folder / "Wrong.md").write_text(header.replace("Demo", "Other") + "wrong project")
-        hit, = self.v.context("demo")["results"]
+        (hit,) = self.v.context("demo")["results"]
         self.assertEqual(hit["path"], "Projects/Demo/Current.md")
         self.assertEqual(hit["version"], self.v.read(hit["path"])["version"])
         self.assertFalse(self.v.context("other")["results"])
@@ -161,8 +163,10 @@ class IndexTest(unittest.TestCase):
         folder = self.v.root / "Projects" / "Demo"
         folder.mkdir(parents=True)
         path = folder / "Current-State.md"
-        header = ("---\nschema: memora-checkpoint/v1\nproject: Demo\ntype: checkpoint\n"
-                  "timestamp: 2026-01-01T00:00:00Z\nstatus: current\n---\n")
+        header = (
+            "---\nschema: memora-checkpoint/v1\nproject: Demo\ntype: checkpoint\n"
+            "timestamp: 2026-01-01T00:00:00Z\nstatus: current\n---\n"
+        )
         (folder / "Decisions.md").write_text("unrelated")
         with self.assertRaisesRegex(ValueError, "No current"):
             checkpoint(self.v, "Demo")
@@ -187,9 +191,14 @@ class IndexTest(unittest.TestCase):
             checkpoint(self.v, "Demo")
 
     def test_metadata(self):
-        self.p.write_text("---\nproject: Demo\ntags: [Tech, data]\ntype: ADR\n---\n"
-                          "# First\nEnglish\n## Escolha\nConfirmação #api [[Target|link]]", encoding="utf8")
-        hit, = self.v.search("confirmacao", project="demo", tag="tech", note_type="adr")["results"]
+        self.p.write_text(
+            "---\nproject: Demo\ntags: [Tech, data]\ntype: ADR\n---\n"
+            "# First\nEnglish\n## Escolha\nConfirmação #api [[Target|link]]",
+            encoding="utf8",
+        )
+        (hit,) = self.v.search("confirmacao", project="demo", tag="tech", note_type="adr")[
+            "results"
+        ]
         self.assertEqual((hit["heading"], hit["start_line"], hit["end_line"]), ("Escolha", 8, 9))
         self.assertEqual(hit["links"], ["Target"])
         self.assertIn("api", hit["tags"])
@@ -199,8 +208,8 @@ class IndexTest(unittest.TestCase):
     def test_concurrent(self):
         self.p.write_bytes(b"# A\nword\n# B\nword")
         with ThreadPoolExecutor(4) as pool:
-            pages = list(pool.map(lambda i: self.v.search("word", 1, offset=i%2), range(8)))
-        self.assertEqual([p["results"][0]["heading"] for p in pages], ["A","B"]*4)
+            pages = list(pool.map(lambda i: self.v.search("word", 1, offset=i % 2), range(8)))
+        self.assertEqual([p["results"][0]["heading"] for p in pages], ["A", "B"] * 4)
         self.assertEqual(len({page["generation"] for page in pages}), 1)
         self.assertEqual(sum(page["hashed"] for page in pages), 1)
 
@@ -208,7 +217,10 @@ class IndexTest(unittest.TestCase):
         self.p.write_bytes(b"old")
         self.v.status()
         self.p.write_bytes(b"new")
-        with patch("brain.index.parse", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with (
+            patch("brain.index.parse", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
             self.v.status(True)
         db = sqlite3.connect(self.v.index)
         self.addCleanup(db.close)
@@ -218,7 +230,7 @@ class IndexTest(unittest.TestCase):
     def test_bad_inputs(self):
         self.p.write_bytes(b"---\ntags: [\n---\nrecover")
         self.assertTrue(self.v.search("recover")["results"])
-        for raw in (b"\xff", b"x"*(MAX_FILE_BYTES+1)):
+        for raw in (b"\xff", b"x" * (MAX_FILE_BYTES + 1)):
             self.p.write_bytes(raw)
             self.assertEqual(self.v.status()["notes"], 0)
         self.v.index = self.v.root / "bad.db"
@@ -237,12 +249,16 @@ class IndexTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows junction")
     def test_junction(self):
         import subprocess
+
         outside = self.v.root.parent / "outside"
         outside.mkdir()
         (outside / "hidden.md").write_bytes(b"hidden")
         link = self.v.root / "escape"
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
-                       check=True, capture_output=True)
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+            check=True,
+            capture_output=True,
+        )
         self.assertEqual(self.v.paths(), [])
         with self.assertRaises(ValueError):
             self.v.read("escape/hidden.md")

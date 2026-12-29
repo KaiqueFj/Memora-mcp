@@ -1,10 +1,11 @@
 """Read-only Obsidian vault access. No network, mutation or arbitrary file reads."""
+
 from __future__ import annotations
 
 import hashlib
 import os
 import stat
-from pathlib import Path, PureWindowsPath, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import index
 from .markdown import excerpt
@@ -20,8 +21,15 @@ if os.name == "nt":
 
     _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     _open = _kernel.CreateFileW
-    _open.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _open.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
     _open.restype = wintypes.HANDLE
     _basic = _kernel.GetFileInformationByHandleEx
     _basic.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -63,7 +71,12 @@ class Vault:
         p = PurePosixPath(relative)
         parts = relative.split("/")
         if p.is_absolute() or any(
-            not s or s.endswith((" ", ".")) or PureWindowsPath(s).is_reserved() or s in {".", ".."} or s.startswith(".") or s.casefold() in EXCLUDED
+            not s
+            or s.endswith((" ", "."))
+            or PureWindowsPath(s).is_reserved()
+            or s in {".", ".."}
+            or s.startswith(".")
+            or s.casefold() in EXCLUDED
             for s in parts
         ):
             raise ValueError("Path is outside the permitted vault scope")
@@ -73,7 +86,8 @@ class Vault:
     def _is_link(path: Path) -> bool:
         info = path.lstat()
         return stat.S_ISLNK(info.st_mode) or bool(
-            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
         )
 
     def _resolve(self, relative: str, *, directory: bool = False) -> Path:
@@ -131,9 +145,13 @@ class Vault:
                 try:
                     self._parts(relative)
                     info = (parent_path / name).lstat()
-                    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                            and info.st_size <= MAX_FILE_BYTES):
+                    if (
+                        stat.S_ISREG(info.st_mode)
+                        and info.st_nlink == 1
+                        and not getattr(info, "st_file_attributes", 0)
+                        & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        and info.st_size <= MAX_FILE_BYTES
+                    ):
                         try:
                             found[relative] = _stamp(parent_path / name, info)
                         except OSError:
@@ -159,7 +177,11 @@ class Vault:
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100")
         paths = self.paths(folder)
-        return {"paths": paths[offset:offset+limit], "total": len(paths), "truncated": len(paths) > offset + limit}
+        return {
+            "paths": paths[offset : offset + limit],
+            "total": len(paths),
+            "truncated": len(paths) > offset + limit,
+        }
 
     def search(self, query: str, limit=5, folder="", **filters):
         return index.run(self, query=query, limit=limit, folder=folder, **filters)

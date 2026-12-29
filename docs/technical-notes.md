@@ -83,6 +83,19 @@ and read returned `AMBER-ORCHID-731`. Each client received a tool error for `../
 These checks cover local tool execution. Live model selection of tools, answer quality, desktop
 and cloud integrations and remote OAuth require separate validation.
 
+## Code style
+
+Use Ruff for consistent Python formatting and basic lint checks. It is a development tool only,
+not a Memora runtime dependency. From the checkout with the virtual environment active:
+
+```powershell
+python -m pip install ruff==0.17.8
+ruff check --fix brain tests demo.py server.py
+ruff format brain tests demo.py server.py
+```
+
+CI checks lint and format without changing files. Keep functional changes separate from formatting.
+
 ## Local index
 
 Run these commands from the project directory. The benchmark uses a separate temporary vault.
