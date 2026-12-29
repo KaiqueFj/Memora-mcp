@@ -247,6 +247,7 @@ class Integration(unittest.TestCase):
         first = batch(1, change("one.md", "original"))
         send(first, 200)
         send(first, 200)
+        send(dict(first, more=True), 409)
         send(dict(first, changes=[change("one.md", "modified")]), 409)
         send(batch(1), 409)
         send(batch(3), 409)
@@ -300,9 +301,11 @@ class Integration(unittest.TestCase):
             allow.write_text(json.dumps([CHECKPOINT]))
 
             def run():
-                subprocess.run([sys.executable, "-m", "brain.publisher", str(root), str(allow), str(state)],
-                               env=dict(os.environ, MEMORA_VAULT=self.vault, MEMORA_DEVICE=self.device),
-                               timeout=30, check=True, capture_output=True)
+                result = subprocess.run([sys.executable, "-m", "brain.publisher", str(root), str(allow), str(state)],
+                                        env=dict(os.environ, MEMORA_VAULT=self.vault, MEMORA_DEVICE=self.device),
+                                        timeout=30, check=True, capture_output=True, text=True)
+                self.assertEqual(result.stderr, "")
+                self.assertRegex(result.stdout, r"^Acknowledged snapshot \d+ selected=1 elapsed_ms=\d+\n$")
 
             run()
             self.stop()
@@ -491,6 +494,114 @@ runpy.run_module('brain.publisher', run_name='__main__')
                     publisher.publish(root, ["allowed.md"], *args)
                 self.assertEqual(send.call_count, 3)
             self.assertEqual(self.api("manifest", self.device, method="GET").json()["sequence"], 0)
+
+    def test_split_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/"vault"
+            root.mkdir()
+            paths = [f"{i:02}.md" for i in range(32)]
+            body = b"planets " * 2048
+            for path in paths:
+                (root/path).write_bytes(body)
+            args = (Path(tmp)/"state.sqlite", self.base, self.vault, self.device)
+            with self.assertRaises(ValueError):
+                publisher.publish(root, paths + ["33.md"], *args)
+            (root/paths[-1]).write_bytes(body + b"x")
+            with self.assertRaisesRegex(ValueError, "source limit"):
+                publisher.publish(root, paths, *args)
+            (root/paths[-1]).write_bytes(b'"' * 262144)
+            with self.assertRaisesRegex(ValueError, "batch limit"):
+                publisher.publish(root, paths[:1] + paths[-1:], *args)
+            self.assertEqual(self.api("manifest", self.device, method="GET").json()["sequence"], 0)
+            (root/paths[-1]).write_bytes(body)
+            with connect() as db:
+                db.execute("""INSERT INTO documents(vault_id,doc_id,revision)
+                              SELECT %s,gen_random_uuid(),1 FROM generate_series(1,4065)""", (self.vault,))
+            with self.assertRaisesRegex(ValueError, "identity limit"):
+                publisher.publish(root, paths, *args)
+            with connect() as db:
+                db.execute("DELETE FROM documents WHERE vault_id=%s", (self.vault,))
+            original = publisher.request
+            sizes = []
+
+            def interrupt(client, method, url, content=None):
+                ack = original(client, method, url, content)
+                if content:
+                    sizes.append(len(content))
+                    if len(sizes) == 1:
+                        self.assertTrue(json.loads(content)["more"])
+                        raise TimeoutError
+                return ack
+
+            with patch.object(publisher, "request", interrupt):
+                with self.assertRaises(TimeoutError):
+                    publisher.publish(root, paths, *args)
+                result = self.call(("list_notes", {}), ("read_note", {"path": paths[0]}),
+                                   ("search_notes", {"query": "planets"}))
+                self.assertEqual(result, [None]*3)
+                self.assertEqual(publisher.publish(root, paths, *args)["sequence"], 2)
+            self.assertEqual(len(sizes), 2)
+            self.assertLessEqual(max(sizes), publisher.MAX_BATCH)
+            listing, note = self.call(("list_notes", {}), ("read_note", {"path": paths[-1]}))
+            self.assertEqual(listing["total"], 32)
+            self.assertEqual(listing["freshness"], "recent")
+            self.assertEqual(note["version"], sha256(body).hexdigest())
+            print(f"512 KiB, 32 notes, encoded batches {sizes}", flush=True)
+            # The database independently rejects both limits, even for a direct device client.
+            docs = self.api("manifest", self.device, method="GET").json()["documents"]
+            oversized = change(paths[0], (body+b"x").decode(), 2, docs[paths[0]]["doc_id"])
+            for c in [change("extra.md", "", doc_id=uid()), oversized]:
+                self.assertEqual(self.api("sync", self.device, batch(3, c)).status_code, 409)
+            # Replace a full snapshot. Dropping the remaining approval after an
+            # interrupted commit must finalize only the newly approved selection.
+            for path in paths:
+                (root/path).write_bytes(b"orchids " * 2048)
+            sizes.clear()
+            with patch.object(publisher, "request", interrupt), self.assertRaises(TimeoutError):
+                publisher.publish(root, paths, *args)
+            self.assertEqual(publisher.publish(root, paths[:1], *args)["sequence"], 4)
+            listing, old, new = self.call(("list_notes", {}), ("search_notes", {"query": "planets"}),
+                                          ("search_notes", {"query": "orchids"}))
+            self.assertEqual(listing["paths"], paths[:1])
+            self.assertEqual(old["results"], [])
+            self.assertEqual(new["results"][0]["path"], paths[0])
+
+    def test_full_snapshot_resize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/"vault"
+            root.mkdir()
+            paths = ["a.md", "b.md", "c.md"]
+            args = (root, paths, Path(tmp)/"state.sqlite", self.base, self.vault, self.device)
+            for sizes, word in [([16, 256, 240], b"planets "), ([256, 240, 16], b"orchids ")]:
+                for path, kib in zip(paths, sizes):
+                    (root/path).write_bytes(word * (kib*128))
+                publisher.publish(*args)
+                actual = self.api("manifest", self.device, method="GET").json()
+                for path, kib in zip(paths, sizes):
+                    doc = actual["documents"][path]
+                    self.assertEqual(actual["sizes"][doc["doc_id"]], kib*1024)
+                    self.assertEqual(doc["version"], sha256((root/path).read_bytes()).hexdigest())
+            self.assertEqual(actual["sequence"], 4)
+
+    def test_y_workspace_budget(self):
+        self.stop()
+        self.start()
+        subject, vault = self.owner()
+        other = self.token(sub=subject, vault_id=vault)
+        with connect() as db:
+            second = uid()
+            db.execute("""INSERT INTO vaults(vault_id,workspace_id)
+                          SELECT %s,workspace_id FROM vaults WHERE vault_id=%s""", (second, self.vault))
+        for _ in range(60):
+            self.assertEqual(self.api("manifest", self.device, method="GET").status_code, 200)
+        response = self.api("manifest", self.device, method="GET")
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("retry-after", response.headers)
+        for v in (self.vault, second):
+            self.assertEqual(self.client.post("/mcp", headers=headers(self.token(vault_id=v))).status_code, 429)
+        self.assertEqual(self.api("manifest", uid(), method="GET").status_code, 403)
+        self.assertEqual(self.call(("list_notes", {}), token=other)[0]["total"], 0)
+        self.assertEqual(self.api("publisher", self.manage, method="DELETE").status_code, 204)
 
     def test_z_rate_budget(self):
         # Start with a fresh single-process budget, then exhaust it without sending any credentials.

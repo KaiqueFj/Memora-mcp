@@ -16,11 +16,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 import psycopg
 from pydantic import ValidationError
+from starlette.middleware.exceptions import ExceptionMiddleware
 import uvicorn
 
 from .publisher import MAX_BATCH, UUID_PATTERN, endpoint
 from .reader import Reader
-from .replica import Conflict, Denied, apply_batch, authorized, connect, manifest
+from .replica import Conflict, Denied, Limited, apply_batch, authorized, connect, manifest
 from .tools import INSTRUCTIONS, register
 
 
@@ -51,9 +52,11 @@ class Verifier:
                                  expires_at=claims["exp"], scopes=claims["scope"].split(),
                                  resource=self.resource, claims=claims)
             if scope in access.scopes:
-                with authorized(claims["vault_id"], access=access, scope=scope):
+                with authorized(claims["vault_id"], access=access, scope=scope, verifying=True):
                     pass
             return access  # SDK enforces required scopes even on tools/list and initialize.
+        except Limited:
+            raise
         except Exception:
             return None
 
@@ -156,6 +159,13 @@ def create_app():
     def denied(request, exc):
         return Response(status_code=403)
 
+    @app.exception_handler(Limited)
+    def limited(request, exc):
+        return Response(status_code=429, headers={"Retry-After": "60"})
+
+    # SDK authentication runs outside the mounted app's route exception handlers.
+    transport.add_middleware(ExceptionMiddleware, handlers={Limited: limited})
+
     @app.exception_handler(Conflict)
     @app.exception_handler(psycopg.IntegrityError)
     def conflict(request, exc):
@@ -186,7 +196,7 @@ def create_app():
     @app.get(route + "manifest")
     def state(vault: str, request: Request):
         with authorized(vault, device=bearer(request), scope="publish") as (db, row):
-            return dict(sequence=row["snapshot"], last_batch=row["last_batch"], documents=manifest(db, vault))
+            return dict(sequence=row["snapshot"], last_batch=row["last_batch"], **manifest(db, vault))
 
     @app.post(route + "sync")
     async def sync(vault: str, request: Request):

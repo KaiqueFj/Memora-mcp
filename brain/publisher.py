@@ -17,10 +17,13 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .cache import LockBusy, exclusive
+from .markdown import parse
 from .vault import MAX_FILE_BYTES, Vault
 
 MAX_BATCH = 524288
+MAX_SOURCE = 524288
 MAX_NOTES = 32
+MAX_SNAPSHOTS = 100000
 UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 
 
@@ -69,6 +72,11 @@ class Batch(BaseModel):
     batch_id: str = Field(pattern=UUID_PATTERN)
     sequence: int = Field(ge=1, le=2**63-1)
     changes: list[Change] = Field(max_length=2 * MAX_NOTES)
+    more: bool = False
+
+    def encode(self):
+        # Preserve the original receipt digest for single and final batches.
+        return self.model_dump_json(exclude=None if self.more else {"more"}).encode()
 
     @model_validator(mode="after")
     def unique(self):
@@ -77,10 +85,22 @@ class Batch(BaseModel):
         return self
 
 
+def indexed_source(change):
+    body = change.body.removeprefix("\ufeff")
+    if body.count("[[") > 512:
+        raise ValueError("Too many links")
+    project, kind, tags, links, chunks, checkpoint = parse(change.path, body)
+    if (len(chunks) > 256 or len(tags) + len(links) > 256
+            or any(len(c[2]) > 512 for c in chunks)):
+        raise ValueError("Note exceeds indexing limits")
+    return body, project, kind, tags, links, chunks, checkpoint
+
+
 def differences(vault, allow, manifest):
     if not isinstance(allow, list) or len(allow) > MAX_NOTES or len(set(allow)) != len(allow):
         raise ValueError("Explicit, unique file list required")
     current = {}
+    size = 0
     for name in sorted(allow):
         path = approved(name)
         try:
@@ -98,6 +118,9 @@ def differences(vault, allow, manifest):
             if not vault.root.is_dir():
                 raise
             continue
+        size += len(body.encode())
+        if size > MAX_SOURCE:
+            raise ValueError("Vault exceeds source limit")
         if version != sha256(body.encode()).hexdigest():
             body = "\ufeff" + body  # Preserve the exact Phase 2 byte hash.
         current[path] = dict(body=body, version=version, modified=modified)
@@ -121,11 +144,35 @@ def differences(vault, allow, manifest):
                    path=p, version=manifest[p]["version"]) for p in sorted(gone)] + updates
 
 
+def batches(sequence, changes, sizes):
+    batch = Batch(sequence=sequence, batch_id=str(uuid4()), changes=changes)
+    if len(batch.encode()) <= MAX_BATCH:
+        return [batch]
+
+    # Preflight the entire split before the first POST. Free space before growing
+    # other documents, including when the previous snapshot was already full.
+    def growth(change):
+        size = len(change.body.removeprefix("\ufeff").encode()) if change.body is not None else 0
+        return change.body is not None, size - sizes.get(change.doc_id, 0)
+
+    planned = []
+    for change in sorted(changes, key=growth):
+        if change.body is not None:
+            indexed_source(change)
+        if not planned or len(planned[-1].encode()) + 1 + len(change.model_dump_json().encode()) > MAX_BATCH:
+            planned.append(Batch(sequence=sequence + len(planned), batch_id=str(uuid4()), changes=[], more=True))
+        planned[-1].changes.append(change)
+    planned[-1].more = False
+    if any(len(part.encode()) > MAX_BATCH for part in planned):
+        raise ValueError("Single change exceeds batch limit")
+    return planned
+
+
 def request(client, method, route, content=None):
     for attempt in range(3):
         try:
             response = client.request(method, route, content=content)
-            if response.status_code not in (429, 502, 503, 504):
+            if response.status_code not in (502, 503, 504):
                 response.raise_for_status()
                 return response.json()
         except httpx.TransportError:
@@ -185,27 +232,31 @@ def publish(root, allow, state, base, vault_id, token):
         if previous != {p: dict(row, indexed=True) for p, row in remote.items()}:
             raise ValueError("Replica manifest diverged")
         changes = differences(vault, allow, remote)
-        if recovered and not changes:
+        if recovered and not old.more and not changes:
             save_state(db, old.sequence, previous, None, pending)
             return dict(sequence=old.sequence, batch_id=old.batch_id)
-        batch = Batch(sequence=server["sequence"] + 1, batch_id=str(uuid4()), changes=changes)
+        if "remaining_ids" in server and sum(c.revision == 1 for c in changes) > server["remaining_ids"]:
+            raise ValueError("Document identity limit reached")
+        plan = batches(server["sequence"] + 1, changes, server.get("sizes", {}))
+        if plan[-1].sequence > MAX_SNAPSHOTS:
+            raise ValueError("Snapshot limit reached")
         # Never resend unapproved bytes. Reuse the pending key only for an identical scan.
-        if old and old.sequence == batch.sequence:
+        if old and old.sequence == plan[0].sequence:
             created = {c.path: c.doc_id for c in old.changes if c.revision == 1}
-            for change in changes:
+            for change in plan[0].changes:
                 if change.revision == 1 and change.path in created:
                     change.doc_id = created[change.path]
-            if old.changes == changes:
-                batch = old
-        encoded = batch.model_dump_json().encode()
-        if len(encoded) > MAX_BATCH:
-            raise ValueError("Batch too large")
-        save_state(db, server["sequence"], previous, encoded, pending)
-        ack = request(client, "POST", "sync", encoded)
-        if ack != {"sequence": batch.sequence, "batch_id": batch.batch_id}:
-            raise ValueError("Invalid acknowledgement")
-        remote = resulting_manifest(remote, changes)
-        save_state(db, batch.sequence, remote, None, encoded)
+            if old.changes == plan[0].changes and old.more == plan[0].more:
+                plan[0] = old
+        for batch in plan:
+            encoded = batch.encode()
+            save_state(db, batch.sequence - 1, previous, encoded, pending)
+            ack = request(client, "POST", "sync", encoded)
+            if ack != {"sequence": batch.sequence, "batch_id": batch.batch_id}:
+                raise ValueError("Invalid acknowledgement")
+            previous = resulting_manifest(previous, batch.changes)
+            save_state(db, batch.sequence, previous, None, encoded)
+            pending = None
         return ack
 
 
@@ -215,11 +266,20 @@ if __name__ == "__main__":
     parser.add_argument("allowlist", type=Path)
     parser.add_argument("state", type=Path)
     args = parser.parse_args()
+    start = time.monotonic()
     try:
-        result = publish(args.root, json.loads(args.allowlist.read_text("utf8")), args.state,
+        allow = json.loads(args.allowlist.read_text("utf8"))
+        result = publish(args.root, allow, args.state,
                          os.environ["MEMORA_BASE"], os.environ["MEMORA_VAULT"], os.environ["MEMORA_DEVICE"])
-        print("Acknowledged snapshot", result["sequence"])
+        print(f"Acknowledged snapshot {result['sequence']} selected={len(allow)} "
+              f"elapsed_ms={int((time.monotonic()-start)*1000)}")
     except LockBusy:
         raise SystemExit("Publisher busy. Retry after the current sync finishes.") from None
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 429:
+            raise SystemExit("Sync rate limited. Retry in one minute with the same state.") from None
+        raise SystemExit(f"Sync rejected (HTTP {exc.response.status_code}). Preserve publisher state.") from None
+    except httpx.TransportError:
+        raise SystemExit("Sync interrupted. Retry with the same state after checking service availability.") from None
     except Exception:
         raise SystemExit("Sync failed. Check enrollment, scope, limits and replica state.") from None

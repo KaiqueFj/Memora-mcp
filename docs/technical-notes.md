@@ -210,14 +210,14 @@ environment variables or a secret store. Only use plain HTTP on 127.0.0.1 with s
   bytes. The allowlist is a reviewed JSON array of exact relative Markdown paths, for example
   `["01-Projects/AtendeFlow/Current-State.md"]`. No wildcards. Missing or deselected files become
   tombstones. An explicit empty array withdraws everything. Verify mounted storage before running.
-  Invalid input aborts the batch, so the prior snapshot stays readable until withdrawal succeeds.
+  A failed scan before the first POST leaves the prior snapshot readable.
   Use management revocation for urgent removal. Review file contents and links for sensitive text.
 
 ### Consistency and limits
 
 Each pass hashes every selected file, compares the manifest and repairs missing chunks. A unique
 unchanged hash can follow a rename. Ambiguous moves become deletion and creation. The publisher
-persists a pending batch before sending, retries transient failures up to three attempts and
+persists a pending batch before sending, retries transport failures and HTTP 502–504 up to three attempts and
 rechecks approval after a restart. A matching committed receipt recovers a lost acknowledgement.
 Each run exclusively locks the resolved state file's adjacent `.lock` file before opening SQLite.
 Overlapping runs exit immediately with “Publisher busy”. Retry after the active run ends.
@@ -228,6 +228,14 @@ A vault lock serializes writes and protects each read. Source revisions, section
 snapshot commit together. Identical replays return the original acknowledgement. Deletes leave
 only identity and revision. Tombstones and receipts are bounded and retained for this prototype.
 
+If JSON overhead pushes a selection over the request limit, the publisher preflights the split,
+then sends withdrawals and shrinking notes before growing notes. Each batch has its own sequence
+and receipt. A single encoded change must fit one request. A nonfinal batch carries `more=true`.
+While the latest receipt has no sync timestamp, MCP reads fail closed. An interrupted split
+therefore pauses reads until you rerun the publisher with the same state and a reviewed allowlist.
+It rescans the source before resuming. Never downgrade either process during a split. No schema
+change is needed. Completed snapshots use the original receipt format.
+
 Each result reports snapshot_version, last_sync_utc and freshness (never, recent or stale after
 five minutes). A successful unchanged scan advances the snapshot too. Freshness describes the
 last sync, never publisher connectivity. Restart pagination after a snapshot change.
@@ -235,11 +243,28 @@ last sync, never publisher connectivity. Restart pagination after a snapshot cha
 The prototype allows 32 live files, 256 KiB per file, 512 KiB per encoded batch and total source
 text, 64 changes, 256 sections per file, 4,096 document identities and 100,000 snapshot numbers
 per vault. Large or highly structured files may hit parsing limits sooner. MCP accepts 16 KiB
-requests. One process permits 240 requests per minute and eight active requests. The request
+requests. One process permits 240 requests per minute and eight active requests. Within that
+limit each authenticated workspace shares 60 MCP and device requests per minute across vaults,
+with a separate 10 management requests. On HTTP 429 wait one minute before retrying. These
+in-memory windows reset on restart. They cannot isolate traffic across workers or prevent
+exhaustion of the shared ingress budget. The CLI reports snapshot, selected path count (including
+missing entries) and elapsed milliseconds. It omits paths, note text and credentials. The request
 budget is 15 seconds, PostgreSQL statement timeout four seconds and lock timeout two seconds.
 The launcher suppresses SDK and access logs. Keep database and proxy logging free of request
 bodies, headers, SQL parameters and error details.
 
+### Recovery drill
+
+Stop the publisher and service after a final ACK. Protect a matching copy of the closed SQLite
+state and a PostgreSQL custom-format dump (`pg_dump -Fc`). Both can contain note data. Restore
+into a separate empty database using `pg_restore --exit-on-error --single-transaction` with the
+required roles present. Keep access isolated. Reconcile grants, disabled accounts, withdrawals
+and revocations since the backup before allowing reads. A backup can resurrect old permissions
+and deleted data. If uncertain, start with an empty replica and fresh enrollment. Verify the
+snapshot, a known citation and a denied credential. Resume from matching state, withdraw a test
+note and confirm the next snapshot omits it from both search and reads.
+
 Before any remote trial, independently approve hosting and budget, enforce TLS including database
-transport, verify provider login and token revocation, add per-tenant operational limits and
-redacted diagnostics, and test a compatible phone while the publisher laptop is powered off.
+transport, verify provider login and token revocation, and enforce shared ingress and tenant
+limits across workers. The remote acceptance test needs a compatible phone or cloud client
+retrieving a new fictional checkpoint with the publisher laptop powered off.
