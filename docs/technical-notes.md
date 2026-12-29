@@ -152,6 +152,35 @@ with a ten-second SQLite progress budget. Interruptions roll back the publish. R
 corruption quarantines the database and sidecars under .corrupt-* and retries once. Protect these
 copies too. Busy and permission errors propagate. Keep this cache on a trusted local filesystem.
 
+### Bilingual retrieval evaluation
+
+Run `python -B -m tests.retrieval` from the checkout. Save stdout outside Git for comparison.
+The v1 fixture creates a temporary vault and empty SQLite cache, times the first status build,
+then calls the production search and context backends once per case in fixed order. Warm means
+an existing index, including manifest checks, without MCP transport. OS caches are uncontrolled.
+
+Farol is development and Serra is held out. Each has 22 single-section targets and four
+negative probes. Only notes enter the index. Judgments stay separate from queries and map file
+numbers plus a/b to lines 1–2 or 3–4, and C to current.md lines 8–9. The empty context request
+has no language. Phrase cases test ordinary FTS terms, with no special phrase operator.
+Recall@5 counts targets found, MRR@5 averages reciprocal rank with zero for misses. Negatives
+score empty pages separately. A valid citation can still be irrelevant. Check every hit against
+source bytes, heading, range, SHA-256 and project. Require identifier and current checkpoint
+at rank one, allowing supporting notes but no superseded checkpoint in context.
+
+On an i7-11390H, 24 notes yielded 48 chunks in 110 ms. Six hidden or excluded files stayed out.
+Serra lexical recall was 15/22, MRR 0.659, with 3/6 paraphrases and 0/4 translations. All four
+identifiers, four phrases, two accent cases and two current requests passed. Three of four
+negative pages were empty. Warm median was 20 ms and nearest-rank p95 was 31 ms.
+
+A disposable [multilingual E5 small](https://huggingface.co/intfloat/multilingual-e5-small/tree/ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3/onnx)
+CPU trial filled open slots after lexical hits at cosine ≥0.82, bypassing IDs and context.
+Serra reached 19/22, MRR 0.748 and p95 91 ms, but only two negative pages stayed empty.
+The extra false match for “teleférico” blocks adoption. These are small synthetic samples.
+Keep lexical retrieval as the default. For a new trial, freeze fresh held-out cases before
+scoring, require at least two extra semantic hits per ten with no lost exact or current hits,
+no new negative failures, verified citations, zero scope leaks and warm p95 below 500 ms.
+
 ## Project checkpoints
 
 Review every field and manually save only in the synthetic vault under `01-Projects/<project>/Current-State.md`.
