@@ -1,4 +1,5 @@
 """One local, version-checked checkpoint for the first turn of a project handoff."""
+
 import argparse
 import json
 from pathlib import Path

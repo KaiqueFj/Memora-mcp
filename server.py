@@ -1,8 +1,10 @@
 """Local stdio MCP entry point. Defaults to the synthetic demo vault."""
-from pathlib import Path
+
 import os
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+
 from brain.tools import INSTRUCTIONS, register
 from brain.vault import Vault
 
@@ -17,7 +19,9 @@ if __name__ == "__main__":
     import json
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", nargs="?", choices=["serve", "status", "refresh", "rebuild"], default="serve")
+    parser.add_argument(
+        "command", nargs="?", choices=["serve", "status", "refresh", "rebuild"], default="serve"
+    )
     command = parser.parse_args().command
     if command == "serve":
         mcp.run(transport="stdio")

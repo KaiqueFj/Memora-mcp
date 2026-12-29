@@ -1,4 +1,5 @@
 """Run the fictional AtendeFlow playground with only Memora's Markdown dependency."""
+
 import subprocess
 import sys
 from pathlib import Path
@@ -30,13 +31,26 @@ def launch():
         ready = False
     if not ready:
         from importlib.util import find_spec
+
         if find_spec("pip") is None:
             subprocess.run([sys.executable, "-m", "ensurepip"], check=True)
         print("Installing PyYAML for the demo...", flush=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                        "--quiet", "-r", requirements], check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--quiet",
+                "-r",
+                requirements,
+            ],
+            check=True,
+        )
 
     from brain.vault import Vault
+
     play(Vault(ROOT / "demo-vault"))
 
 

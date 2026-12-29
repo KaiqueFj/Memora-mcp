@@ -1,4 +1,5 @@
 """Extract a bounded subset of Obsidian metadata without executing YAML tags."""
+
 import re
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -30,8 +31,12 @@ def _checkpoint(data):
     # A checkpoint is eligible for project context only with explicit, matching
     # scope and a v1 UTC timestamp. Historical notes remain searchable by path.
     timestamp = data.get("timestamp")
-    if (data.get("type") != "checkpoint" or data.get("schema") != "memora-checkpoint/v1"
-            or data.get("status") != "current" or not isinstance(timestamp, str)):
+    if (
+        data.get("type") != "checkpoint"
+        or data.get("schema") != "memora-checkpoint/v1"
+        or data.get("status") != "current"
+        or not isinstance(timestamp, str)
+    ):
         return ""
     try:
         parsed = datetime.fromisoformat(timestamp)
@@ -46,7 +51,9 @@ def parse(path, text):
     lines = text.splitlines()
     data, skip = fields(lines)
     parts = PurePosixPath(path).parts
-    fallback = parts[1] if len(parts) > 2 and parts[0].lower() in ("projects", "01-projects") else ""
+    fallback = (
+        parts[1] if len(parts) > 2 and parts[0].lower() in ("projects", "01-projects") else ""
+    )
     project = data.get("project") or fallback
     kind = data.get("type", "")
     checkpoint = ""
@@ -58,7 +65,11 @@ def parse(path, text):
     raw = data.get("tags", [])
     if isinstance(raw, str):
         raw = re.split(r"[,\s]+", raw)
-    tags = {t.lstrip("#").casefold() for t in raw if isinstance(t, str)} if isinstance(raw, list) else set()
+    tags = (
+        {t.lstrip("#").casefold() for t in raw if isinstance(t, str)}
+        if isinstance(raw, list)
+        else set()
+    )
     links = set()
     sections = []
     heading = fence = ""
@@ -82,11 +93,19 @@ def parse(path, text):
         tags.update(t.casefold() for t in re.findall(r"(?<![\w#])#([\w/-]+)", line))
         links.update(re.findall(r"\[\[([^\]|\n]+)(?:\|[^\]]*)?\]\]", line))
     sections.append((start, len(lines), heading))
-    chunks = [(i + 1, min(i + 40, end), h, "\n".join(lines[i:min(i + 40, end)]))
-              for a, end, h in sections for i in range(a, end, 40)]
-    return (project.casefold() if isinstance(project, str) else "",
-            kind.casefold() if isinstance(kind, str) else "",
-            sorted(tags), sorted(links), chunks, checkpoint)
+    chunks = [
+        (i + 1, min(i + 40, end), h, "\n".join(lines[i : min(i + 40, end)]))
+        for a, end, h in sections
+        for i in range(a, end, 40)
+    ]
+    return (
+        project.casefold() if isinstance(project, str) else "",
+        kind.casefold() if isinstance(kind, str) else "",
+        sorted(tags),
+        sorted(links),
+        chunks,
+        checkpoint,
+    )
 
 
 def search_terms(query, context):
@@ -107,15 +126,31 @@ def excerpt(identity, text, checksum, start_line, line_count):
     body = "\n".join(lines[start:end])
     # Return a bounded response, and state that the requested page was clipped.
     clipped = len(body) > 12000
-    return {**identity, "version": checksum, "start_line": start_line,
-            "end_line": end, "total_lines": len(lines), "text": body[:12000],
-            "truncated": clipped or end < len(lines)}
+    return {
+        **identity,
+        "version": checksum,
+        "start_line": start_line,
+        "end_line": end,
+        "total_lines": len(lines),
+        "text": body[:12000],
+        "truncated": clipped or end < len(lines),
+    }
 
 
-def citation(identity, first, last, heading, text, version, modified, project, kind, tags, links, checkpoint):
-    return dict(**identity, checkpoint_utc=checkpoint or None,
-                start_line=first, end_line=last, heading=heading[:512],
-                excerpt=text[:1200], version=version, modified_ns=str(modified),
-                project=project[:256], note_type=kind[:128],
-                tags=[x[:128] for x in tags[:16]],
-                links=[x[:256] for x in links[:12]])
+def citation(
+    identity, first, last, heading, text, version, modified, project, kind, tags, links, checkpoint
+):
+    return dict(
+        **identity,
+        checkpoint_utc=checkpoint or None,
+        start_line=first,
+        end_line=last,
+        heading=heading[:512],
+        excerpt=text[:1200],
+        version=version,
+        modified_ns=str(modified),
+        project=project[:256],
+        note_type=kind[:128],
+        tags=[x[:128] for x in tags[:16]],
+        links=[x[:256] for x in links[:12]],
+    )

@@ -1,18 +1,19 @@
 """Transactional PostgreSQL replica. Each operation locks its authorized vault."""
+
+import os
+import re
+import sys
+import time
 from collections import Counter
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-import os
-import re
-import sys
 from threading import Lock
-import time
 
 import psycopg
 from psycopg.rows import dict_row
 
-from .publisher import Batch, MAX_NOTES, MAX_SNAPSHOTS, MAX_SOURCE, UUID_PATTERN, indexed_source
+from .publisher import MAX_NOTES, MAX_SNAPSHOTS, MAX_SOURCE, UUID_PATTERN, Batch, indexed_source
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 MAX_IDENTITIES = 4096
@@ -53,7 +54,9 @@ def charge(workspace, scope):
 @contextmanager
 def connect():
     with psycopg.connect(os.environ["MEMORA_DSN"], row_factory=dict_row, connect_timeout=3) as db:
-        db.execute("SET LOCAL statement_timeout=4000; SET LOCAL lock_timeout=2000; SET LOCAL timezone='UTC'")
+        db.execute(
+            "SET LOCAL statement_timeout=4000; SET LOCAL lock_timeout=2000; SET LOCAL timezone='UTC'"
+        )
         yield db
 
 
@@ -61,7 +64,9 @@ def migrate(down=False):
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(30773001)")
         db.execute("CREATE TABLE IF NOT EXISTS memora_schema (version integer PRIMARY KEY)")
-        version = db.execute("SELECT coalesce(max(version),0) AS v FROM memora_schema").fetchone()["v"]
+        version = db.execute("SELECT coalesce(max(version),0) AS v FROM memora_schema").fetchone()[
+            "v"
+        ]
         if version not in (0, 1):
             raise RuntimeError("Unsupported schema")
         if down and version:
@@ -73,7 +78,9 @@ def migrate(down=False):
 
 
 @contextmanager
-def authorized(vault_id, *, access=None, scope="notes:read", device=None, write=False, verifying=False):
+def authorized(
+    vault_id, *, access=None, scope="notes:read", device=None, write=False, verifying=False
+):
     if not re.fullmatch(UUID_PATTERN, vault_id):
         raise Denied
     with connect() as db:
@@ -90,13 +97,15 @@ def authorized(vault_id, *, access=None, scope="notes:read", device=None, write=
                 (SELECT 1 FROM revoked_tokens WHERE issuer=w.issuer AND jti=%s)"""
             params.extend((access.claims["iss"], access.subject, access.claims["jti"]))
         lock = "FOR UPDATE OF v" if write else "FOR SHARE OF v"
-        row = db.execute(f"""SELECT v.vault_id, v.workspace_id, v.snapshot, v.synced,
+        row = db.execute(
+            f"""SELECT v.vault_id, v.workspace_id, v.snapshot, v.synced,
                             v.publisher IS NOT NULL AS enrolled,
                             (SELECT batch_id::text FROM receipts r WHERE r.vault_id=v.vault_id
                              AND r.sequence=v.snapshot) AS last_batch
                             FROM vaults v JOIN workspaces w USING(workspace_id)
                             WHERE v.vault_id=%s AND v.enabled AND w.enabled AND {condition} {lock}""",
-                         params).fetchone()
+            params,
+        ).fetchone()
         if not row or (access and access.expires_at <= time.time()):
             raise Denied
         if device is not None or verifying:
@@ -105,20 +114,26 @@ def authorized(vault_id, *, access=None, scope="notes:read", device=None, write=
 
 
 def manifest(db, vault):
-    rows = db.execute("""SELECT path, d.doc_id::text, revision, version, octet_length(body) AS bytes,
+    rows = db.execute(
+        """SELECT path, d.doc_id::text, revision, version, octet_length(body) AS bytes,
                        chunk_count=(SELECT count(*) FROM sections s
                        WHERE (s.vault_id,s.doc_id)=(d.vault_id,d.doc_id)) AS indexed
-                       FROM documents d WHERE vault_id=%s AND path IS NOT NULL""", (vault,))
+                       FROM documents d WHERE vault_id=%s AND path IS NOT NULL""",
+        (vault,),
+    )
     documents = {row.pop("path"): row for row in rows}
     sizes = {row["doc_id"]: row.pop("bytes") for row in documents.values()}
-    used = db.execute("SELECT count(*) AS n FROM documents WHERE vault_id=%s", (vault,)).fetchone()["n"]
-    return dict(documents=documents, sizes=sizes, remaining_ids=MAX_IDENTITIES-used)
+    used = db.execute("SELECT count(*) AS n FROM documents WHERE vault_id=%s", (vault,)).fetchone()[
+        "n"
+    ]
+    return dict(documents=documents, sizes=sizes, remaining_ids=MAX_IDENTITIES - used)
 
 
 def replace(db, vault, change):
     key = (vault, change.doc_id)
-    prior = db.execute("SELECT revision,path,version FROM documents WHERE vault_id=%s AND doc_id=%s",
-                       key).fetchone()
+    prior = db.execute(
+        "SELECT revision,path,version FROM documents WHERE vault_id=%s AND doc_id=%s", key
+    ).fetchone()
     if prior:
         if not prior["path"] or prior["revision"] + 1 != change.revision:
             raise Conflict
@@ -128,50 +143,94 @@ def replace(db, vault, change):
     if change.body is None:
         if not prior or (prior["path"], prior["version"]) != (change.path, change.version):
             raise Conflict
-        db.execute("INSERT INTO documents(vault_id,doc_id,revision) VALUES (%s,%s,%s)",
-                   (*key, change.revision))
+        db.execute(
+            "INSERT INTO documents(vault_id,doc_id,revision) VALUES (%s,%s,%s)",
+            (*key, change.revision),
+        )
         return
     try:
         body, project, kind, tags, links, chunks, checkpoint = indexed_source(change)
     except ValueError:
         raise Conflict from None
-    db.execute("""INSERT INTO documents(vault_id,doc_id,revision,path,version,modified,body,
+    db.execute(
+        """INSERT INTO documents(vault_id,doc_id,revision,path,version,modified,body,
                   project,kind,tags,links,checkpoint,chunk_count)
                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-               (*key, change.revision, change.path, change.version, change.modified, body,
-                project, kind, tags, links, checkpoint, len(chunks)))
+        (
+            *key,
+            change.revision,
+            change.path,
+            change.version,
+            change.modified,
+            body,
+            project,
+            kind,
+            tags,
+            links,
+            checkpoint,
+            len(chunks),
+        ),
+    )
     with db.cursor() as cursor:
-        cursor.executemany("""INSERT INTO sections VALUES (%s,%s,%s,%s,%s,%s,%s,
+        cursor.executemany(
+            """INSERT INTO sections VALUES (%s,%s,%s,%s,%s,%s,%s,
             setweight(to_tsvector('simple',%s),'A') || to_tsvector('simple',%s))""",
-            [(*key, change.revision, first, last, heading, text,
-              Path(change.path).stem + " " + heading, text) for first, last, heading, text in chunks])
+            [
+                (
+                    *key,
+                    change.revision,
+                    first,
+                    last,
+                    heading,
+                    text,
+                    Path(change.path).stem + " " + heading,
+                    text,
+                )
+                for first, last, heading, text in chunks
+            ],
+        )
 
 
 def apply_batch(vault, device, raw):
     with authorized(vault, device=device, scope="publish", write=True) as (db, row):
         batch = Batch.model_validate_json(raw)
         digest = sha256(batch.encode()).digest()
-        receipt = db.execute("""SELECT sequence,digest FROM receipts
-                              WHERE vault_id=%s AND batch_id=%s""", (vault, batch.batch_id)).fetchone()
+        receipt = db.execute(
+            """SELECT sequence,digest FROM receipts
+                              WHERE vault_id=%s AND batch_id=%s""",
+            (vault, batch.batch_id),
+        ).fetchone()
         if receipt:
             if receipt["digest"] != digest or receipt["sequence"] != batch.sequence:
                 raise Conflict
         else:
-            if batch.sequence != row["snapshot"] + 1 or batch.sequence + int(batch.more) > MAX_SNAPSHOTS:
+            if (
+                batch.sequence != row["snapshot"] + 1
+                or batch.sequence + int(batch.more) > MAX_SNAPSHOTS
+            ):
                 raise Conflict
             for change in batch.changes:
                 replace(db, vault, change)
-            usage = db.execute("""SELECT count(path) AS active, count(*) AS total,
+            usage = db.execute(
+                """SELECT count(path) AS active, count(*) AS total,
                                 sum(octet_length(body)) AS bytes FROM documents WHERE vault_id=%s""",
-                               (vault,)).fetchone()
-            if (usage["active"] > MAX_NOTES or usage["total"] > MAX_IDENTITIES
-                    or (usage["bytes"] or 0) > MAX_SOURCE):
+                (vault,),
+            ).fetchone()
+            if (
+                usage["active"] > MAX_NOTES
+                or usage["total"] > MAX_IDENTITIES
+                or (usage["bytes"] or 0) > MAX_SOURCE
+            ):
                 raise Conflict
-            db.execute("INSERT INTO receipts VALUES (%s,%s,%s,%s)",
-                       (vault, batch.sequence, batch.batch_id, digest))
-            db.execute("""UPDATE vaults SET snapshot=%s,
+            db.execute(
+                "INSERT INTO receipts VALUES (%s,%s,%s,%s)",
+                (vault, batch.sequence, batch.batch_id, digest),
+            )
+            db.execute(
+                """UPDATE vaults SET snapshot=%s,
                        synced=CASE WHEN %s THEN NULL ELSE clock_timestamp() END WHERE vault_id=%s""",
-                       (batch.sequence, batch.more, vault))
+                (batch.sequence, batch.more, vault),
+            )
     return dict(sequence=batch.sequence, batch_id=batch.batch_id)
 
 

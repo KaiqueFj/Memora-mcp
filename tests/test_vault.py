@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+
 from brain.vault import Vault
 
 
@@ -10,7 +11,9 @@ class VaultTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "Projects").mkdir()
-        (self.root / "Projects" / "Decision.md").write_text("# Decision\nConfirmação idempotente.\n", encoding="utf-8")
+        (self.root / "Projects" / "Decision.md").write_text(
+            "# Decision\nConfirmação idempotente.\n", encoding="utf-8"
+        )
         (self.root / "Other.md").write_text("Idempotente em outro contexto.", encoding="utf-8")
         (self.root / ".obsidian").mkdir()
         (self.root / ".obsidian" / "hidden.md").write_text("hidden keyword", encoding="utf-8")
@@ -32,8 +35,10 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(hit["end_line"], 2)
 
     def test_folder_scope(self):
-        self.assertEqual([r["path"] for r in self.vault.search("idempotente", folder="Projects")["results"]],
-                         ["Projects/Decision.md"])
+        self.assertEqual(
+            [r["path"] for r in self.vault.search("idempotente", folder="Projects")["results"]],
+            ["Projects/Decision.md"],
+        )
 
     def test_read_returns_lines_and_hash(self):
         r = self.vault.read("Projects/Decision.md", 2, 1)
@@ -51,8 +56,16 @@ class VaultTest(unittest.TestCase):
         self.assertFalse(self.vault.search("confirmacao")["results"])
 
     def test_traversal_and_private_rejected(self):
-        for path in ("../secret.md", "Projects/../Other.md", "C:/secret.md", "/Other.md",
-                     "Projects\\Decision.md", ".obsidian/hidden.md", "private/secret.md", "secret.txt"):
+        for path in (
+            "../secret.md",
+            "Projects/../Other.md",
+            "C:/secret.md",
+            "/Other.md",
+            "Projects\\Decision.md",
+            ".obsidian/hidden.md",
+            "private/secret.md",
+            "secret.txt",
+        ):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.vault.read(path)
 

@@ -1,4 +1,5 @@
 """Lifecycle of the disposable SQLite index, including cross-process recovery."""
+
 import errno
 import os
 import sqlite3
@@ -25,6 +26,7 @@ def exclusive(file, *, wait=True):
     with file.with_name(file.name + ".lock").open("a+b") as stream:
         if os.name == "nt":
             import msvcrt
+
             stream.seek(0)
             try:
                 msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
@@ -34,6 +36,7 @@ def exclusive(file, *, wait=True):
                 raise
         else:
             import fcntl
+
             deadline = time.monotonic() + LOCK_SECONDS
             while True:
                 try:
@@ -65,14 +68,15 @@ def initialize(db):
 def _state(db, vault_id, check):
     if check and db.execute("PRAGMA quick_check").fetchone() != ("ok",):
         raise CorruptCache("Index failed quick_check")
-    version, = db.execute("PRAGMA user_version").fetchone()
+    (version,) = db.execute("PRAGMA user_version").fetchone()
     if version != SCHEMA:
         return None
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"manifest", "notes", "chunks"} <= tables:
         return None
-    return db.execute("SELECT generation, checked FROM manifest WHERE vault=?",
-                      (vault_id,)).fetchone()
+    return db.execute(
+        "SELECT generation, checked FROM manifest WHERE vault=?", (vault_id,)
+    ).fetchone()
 
 
 def access(vault, operation, *, check, rebuild):
@@ -90,8 +94,10 @@ def access(vault, operation, *, check, rebuild):
                     return result
             except sqlite3.DatabaseError as error:
                 code = getattr(error, "sqlite_errorcode", 0) & 255
-                if attempt or (code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
-                               and not isinstance(error, CorruptCache)):
+                if attempt or (
+                    code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+                    and not isinstance(error, CorruptCache)
+                ):
                     raise
                 # Keep the original bytes for inspection. Move the main file last.
                 suffix = ".corrupt-" + uuid.uuid4().hex

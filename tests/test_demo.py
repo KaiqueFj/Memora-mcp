@@ -14,8 +14,11 @@ class PlaygroundTest(unittest.TestCase):
         vault = Vault(ROOT / "demo-vault")
         output = io.StringIO()
         commands = "!!!\nunmatchedxyz\nobservability\n/checkpoint\n/quit\nreplay\n"
-        with tempfile.TemporaryDirectory() as temp, redirect_stdout(output), \
-                patch("sys.stdin", io.StringIO(commands)):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            redirect_stdout(output),
+            patch("sys.stdin", io.StringIO(commands)),
+        ):
             vault.index = Path(temp) / "demo.sqlite3"
             play(vault)
         text = output.getvalue()
