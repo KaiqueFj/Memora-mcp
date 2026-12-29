@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from starlette.middleware.exceptions import ExceptionMiddleware
 import uvicorn
 
-from .publisher import MAX_BATCH, UUID_PATTERN, endpoint
+from .publisher import MAX_BATCH, UUID_PATTERN, endpoint, tls_context
 from .reader import Reader
 from .replica import Conflict, Denied, Limited, apply_batch, authorized, connect, manifest
 from .tools import INSTRUCTIONS, register
@@ -31,7 +31,8 @@ class Verifier:
         endpoint(jwks)
         self.issuer = issuer
         self.resource = resource
-        self.keys = jwt.PyJWKClient(jwks, timeout=3, lifespan=60, cooldown_duration=2)
+        self.keys = jwt.PyJWKClient(jwks, timeout=3, lifespan=60, cooldown_duration=2,
+                                    ssl_context=tls_context())
 
     def verify(self, token, scope):
         try:
@@ -214,5 +215,11 @@ def create_app():
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)  # SDK validation and access traces may contain payloads.
-    uvicorn.run(create_app(), host="127.0.0.1", port=endpoint(os.environ["MEMORA_BASE"]).port or 8000,
+    origin = endpoint(os.environ["MEMORA_BASE"])
+    tls = {}
+    if origin.scheme == "https":
+        tls = dict(ssl_certfile=os.environ["MEMORA_TLS_CERT"], ssl_keyfile=os.environ["MEMORA_TLS_KEY"])
+        if not all(tls.values()):
+            raise SystemExit("HTTPS requires a certificate and private key")
+    uvicorn.run(create_app(), host="127.0.0.1", port=origin.port or (443 if tls else 8000), **tls,
                 access_log=False, proxy_headers=False, timeout_keep_alive=5, ws="none")

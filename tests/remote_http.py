@@ -60,8 +60,8 @@ def headers(token):
     return {"Authorization": "Bearer " + token}
 
 
-async def tools(base, token, calls):
-    async with httpx.AsyncClient(headers=headers(token), trust_env=False, timeout=12) as client:
+async def tools(base, token, calls, verify=True):
+    async with httpx.AsyncClient(headers=headers(token), trust_env=False, timeout=12, verify=verify) as client:
         async with streamable_http_client(base + "/mcp", http_client=client) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -78,6 +78,14 @@ async def tools(base, token, calls):
                     else:
                         results.append(json.loads(item.content[0].text))
                 return results
+
+
+def grant_runtime(db, name):
+    for grant in ("SELECT ON memora_schema, workspaces, revoked_tokens, vaults",
+                  "UPDATE (publisher, snapshot, synced) ON vaults",
+                  "SELECT, INSERT ON receipts",
+                  "SELECT, INSERT, UPDATE, DELETE ON documents, sections"):
+        db.execute(f"GRANT {grant} TO {name}")
 
 
 class Integration(unittest.TestCase):
@@ -119,11 +127,7 @@ class Integration(unittest.TestCase):
                 raise AssertionError("Rollback failed")
         migrate()
         with connect() as db:
-            for grant in ("SELECT ON memora_schema, workspaces, revoked_tokens, vaults",
-                          "UPDATE (publisher, snapshot, synced) ON vaults",
-                          "SELECT, INSERT ON receipts",
-                          "SELECT, INSERT, UPDATE, DELETE ON documents, sections"):
-                db.execute(f"GRANT {grant} TO {name}")
+            grant_runtime(db, name)
         cls.runtime = make_conninfo(dsn, dbname=name, options="-c role=" + name)
         cls.client = httpx.Client(base_url=cls.base, trust_env=False, timeout=15)
         cls.addClassCleanup(cls.client.close)

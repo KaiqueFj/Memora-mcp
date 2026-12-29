@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 import sqlite3
+import ssl
 import stat
 import time
 from urllib.parse import urlsplit
@@ -34,6 +35,11 @@ def endpoint(url):
             or not (u.scheme == "https" or (u.scheme == "http" and u.hostname == "127.0.0.1"))):
         raise ValueError("HTTPS required outside IPv4 loopback")
     return u
+
+
+def tls_context():
+    ca = os.environ.get("MEMORA_CA_FILE")
+    return ssl.create_default_context(cafile=ca) if ca else None
 
 
 def approved(path, folder=False):
@@ -211,7 +217,7 @@ def publish(root, allow, state, base, vault_id, token):
     url = f"{base}/mcp/vaults/{vault_id}/"
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     with exclusive(state, wait=False), closing(sqlite3.connect(state)) as db, httpx.Client(
-            base_url=url, headers=headers, timeout=10, trust_env=False) as client:
+            base_url=url, headers=headers, timeout=10, trust_env=False, verify=tls_context() or True) as client:
         db.execute("CREATE TABLE IF NOT EXISTS publisher (id INTEGER PRIMARY KEY, target, seq, manifest, pending)")
         target = url + vault.vault_id
         with db:
