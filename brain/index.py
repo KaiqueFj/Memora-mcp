@@ -1,60 +1,99 @@
-"""Disposable, per-vault SQLite cache. All reconciliation happens under one writer lock."""
-import hashlib
+"""Stat-first retrieval over a versioned, per-vault FTS5 index."""
 import json
 import os
 import re
-import sqlite3
-from contextlib import closing
+import time
+import uuid
 from pathlib import Path
 
+from . import cache
 from .markdown import parse
 
+RECONCILE_SECONDS = 300
 
-def location(root):
+
+def location(vault_id):
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache")
-    name = hashlib.sha256(str(root).encode()).hexdigest()
-    return base / "SecondBrain" / (name + ".sqlite3")
+    return base / "SecondBrain" / (vault_id + ".sqlite3")
 
 
-def refresh(vault, db, rebuild):
-    db.execute("BEGIN IMMEDIATE")
-    if rebuild:
-        db.execute("DROP TABLE IF EXISTS chunks")
-        db.execute("DROP TABLE IF EXISTS notes")
-    db.execute("""CREATE TABLE IF NOT EXISTS notes(
-        path TEXT PRIMARY KEY, version TEXT, modified INTEGER, project TEXT,
-        kind TEXT, tags TEXT, links TEXT)""")
-    db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
-        path UNINDEXED, first UNINDEXED, last UNINDEXED, title, heading, body,
-        tokenize='unicode61 remove_diacritics 2')""")
-    old = {p: (v, m) for p, v, m in db.execute("SELECT path,version,modified FROM notes")}
-    changed = skipped = 0
-    for path in vault.paths():
+def refresh(vault, db, state, force, context_project):
+    now = time.time()
+    generation, checked = state or ("", 0)
+    full = force or not state or not 0 <= now - checked < RECONCILE_SECONDS
+    previous = dict(db.execute("SELECT path,stamp FROM notes")) if state else {}
+    manifest = vault.manifest()
+    verify = set()
+    if state and context_project and not full:
+        # A same-stat edit may have superseded a previously current checkpoint.
+        verify = {row[0] for row in db.execute(
+            "SELECT path FROM notes WHERE project=? AND checkpoint!=''", (context_project,))}
+    dirty = [p for p, stamp in manifest.items()
+             if full or not stamp or previous.get(p) != stamp or p in verify]
+    removed = previous.keys() - manifest.keys()
+    deleted = len(removed)
+    updated = skipped = 0
+
+    if dirty or removed or full:
+        # SQLite temp tables allow large rebuilds to spill to disk. No main DB
+        # write transaction during file reads, hashing or Markdown parsing.
+        db.execute("CREATE TEMP TABLE incoming(path,version,modified,project,kind,tags,links,stamp,checkpoint)")
+        db.execute("CREATE TEMP TABLE sections(path,first,last,title,heading,body)")
+        db.execute("CREATE TEMP TABLE discard(path PRIMARY KEY)")
+        with db:
+            for path in dirty:
+                try:
+                    content, version, modified = vault._read(path)
+                except (ValueError, OSError):
+                    skipped += 1
+                    if path in previous:
+                        removed.add(path)
+                        deleted += 1
+                    continue
+                if path in previous:
+                    old, = db.execute("SELECT version FROM notes WHERE path=?", (path,)).fetchone()
+                    if old == version:
+                        if previous[path] != manifest[path]:
+                            db.execute("""INSERT INTO incoming SELECT path,version,?,project,
+                                       kind,tags,links,?,checkpoint FROM notes WHERE path=?""",
+                                       (modified, manifest[path], path))
+                        continue
+                    removed.add(path)
+                project, kind, tags, links, chunks, checkpoint = parse(path, content)
+                db.execute("INSERT INTO incoming VALUES(?,?,?,?,?,?,?,?,?)",
+                           (path, version, modified, project, kind, json.dumps(tags),
+                            json.dumps(links), manifest[path], checkpoint))
+                db.executemany("INSERT INTO sections VALUES(?,?,?,?,?,?)",
+                               ((path, a, b, Path(path).stem, h, body) for a, b, h, body in chunks))
+                updated += 1
+            db.executemany("INSERT INTO discard VALUES(?)", ((p,) for p in removed))
+        if updated or removed or not state or db.execute("SELECT 1 FROM incoming LIMIT 1").fetchone():
+            generation = uuid.uuid4().hex
+        if full:
+            checked = now
+        deadline = time.monotonic() + cache.LOCK_SECONDS
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         try:
-            content, version, modified = vault._read(path)
-        except (ValueError, OSError):
-            skipped += 1
-            continue
-        previous = old.pop(path, None)
-        if previous and previous[0] == version:
-            if previous[1] != modified:
-                db.execute("UPDATE notes SET modified=? WHERE path=?", (modified, path))
-            continue
-        project, kind, tags, links, chunks = parse(path, content)
-        if previous:
-            db.execute("DELETE FROM chunks WHERE path=?", (path,))
-        db.execute("INSERT OR REPLACE INTO notes VALUES(?,?,?,?,?,?,?)",
-                   (path, version, modified, project, kind, json.dumps(tags), json.dumps(links)))
-        db.executemany("INSERT INTO chunks VALUES(?,?,?,?,?,?)",
-                       ((path, a, b, Path(path).stem, h, body) for a,b,h,body in chunks))
-        changed += 1
-    for path in old:
-        db.execute("DELETE FROM chunks WHERE path=?", (path,))
-        db.execute("DELETE FROM notes WHERE path=?", (path,))
-    return dict(updated=changed, deleted=len(old), skipped_notes=skipped)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if not state:
+                    cache.initialize(db)
+                if removed:
+                    db.execute("DELETE FROM chunks WHERE path IN discard")
+                    db.execute("DELETE FROM notes WHERE path IN discard")
+                db.execute("INSERT OR REPLACE INTO notes SELECT * FROM incoming")
+                db.execute("INSERT INTO chunks SELECT * FROM sections")
+                db.execute("INSERT OR REPLACE INTO manifest VALUES(?,?,?)",
+                           (vault.vault_id, generation, checked))
+        finally:
+            db.set_progress_handler(None, 0)
+    return dict(updated=updated, deleted=deleted,
+                skipped_notes=skipped, generation=generation, hashed=len(dirty),
+                freshness="hash-scan" if full else "stat-scan",
+                last_full_scan=checked, reconcile_seconds=RECONCILE_SECONDS)
 
 
-def run(vault, *, rebuild=False, query=None, limit=5, folder="", project="", tag="",
+def run(vault, *, rebuild=False, force=False, query=None, limit=5, folder="", project="", tag="",
         note_type="", offset=0, context=False):
     if not 1 <= limit <= 20 or not 0 <= offset <= 1000000:
         raise ValueError("Invalid pagination")
@@ -63,14 +102,12 @@ def run(vault, *, rebuild=False, query=None, limit=5, folder="", project="", tag
     terms = re.findall(r"[^\W_]+", (query or "")[:300])[:24]
     if query is not None and not terms and (not context or query):
         raise ValueError("Provide at least one search term")
-    file = vault.index.resolve()
-    if file.is_relative_to(vault.root):
-        raise ValueError("Index must be outside vault")
-    file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with closing(sqlite3.connect(file, timeout=60)) as db, db:
-        stats = refresh(vault, db, rebuild)
+
+    def retrieve(db, state):
+        stats = refresh(vault, db, state, force, project.casefold() if context else "")
         if query is None:
-            return dict(stats, database=str(file), health=db.execute("PRAGMA quick_check").fetchone()[0],
+            return dict(stats, database=str(vault.index), schema=cache.SCHEMA,
+                        health=db.execute("PRAGMA quick_check").fetchone()[0],
                         notes=db.execute("SELECT count(*) FROM notes").fetchone()[0],
                         chunks=db.execute("SELECT count(*) FROM chunks").fetchone()[0])
         filters = ["1"]
@@ -90,27 +127,40 @@ def run(vault, *, rebuild=False, query=None, limit=5, folder="", project="", tag
             args.append(folder)
         excerpt = "snippet(chunks,5,'','',' ... ',40)" if terms else "body"
         order = "bm25(chunks,0,0,0,2,3,1)," if terms else ""
+        conflict = False
         if context:
+            count, = db.execute("""SELECT count(*) FROM notes WHERE project=?
+                                  AND kind='checkpoint' AND checkpoint!=''""",
+                                (project.casefold(),)).fetchone()
+            conflict = count > 1
+            filters.append("(kind!='checkpoint' OR (checkpoint!='' AND ?))")
+            args.append(count == 1)
+            order = "CASE WHEN kind='checkpoint' THEN 0 ELSE 1 END," + order
             order += """CASE WHEN kind IN ('adr','decision') OR heading LIKE 'ADR%'
                         OR n.path LIKE '%/Decisions.md' THEN 0 ELSE 1 END, length(body) DESC,"""
         sql = f"""SELECT n.path, first, last, heading, {excerpt}, version, modified,
-                  project, kind, tags, links FROM chunks JOIN notes n ON chunks.path=n.path
+                  project, kind, tags, links, checkpoint FROM chunks JOIN notes n ON chunks.path=n.path
                   WHERE {' AND '.join(filters)} ORDER BY {order} n.path, first"""
         results = []
         seen = set()
-        for p,a,b,h,s,v,m,proj,k,t,l in db.execute(sql, args):
+        remaining = offset
+        for p, a, b, h, s, v, m, proj, k, t, l, checkpoint in db.execute(sql, args):
             if context and p in seen:
                 continue
             seen.add(p)
-            if offset:
-                offset -= 1
+            if remaining:
+                remaining -= 1
                 continue
-            results.append(dict(path=p, start_line=a, end_line=b, heading=h[:512],
+            results.append(dict(**vault.identity(p), checkpoint_utc=checkpoint or None,
+                                start_line=a, end_line=b, heading=h[:512],
                                 excerpt=s[:1200], version=v, modified_ns=str(m),
                                 project=proj[:256], note_type=k[:128],
                                 tags=[x[:128] for x in json.loads(t)[:16]],
                                 links=[x[:256] for x in json.loads(l)[:12]]))
             if len(results) > limit:
                 break
-        return dict(query=query[:300], method="keyword-fts5", skipped_notes=stats["skipped_notes"],
-                    results=results[:limit], has_more=len(results)>limit)
+        return dict(stats, query=query[:300], method="keyword-fts5", source="index",
+                    checkpoint_conflict=conflict if context else None,
+                    results=results[:limit], has_more=len(results) > limit)
+
+    return cache.access(vault, retrieve, check=query is None, rebuild=rebuild)

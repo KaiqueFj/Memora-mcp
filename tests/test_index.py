@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from brain.vault import Vault, MAX_FILE_BYTES
+from brain.index import RECONCILE_SECONDS
 
 
 class IndexTest(unittest.TestCase):
@@ -34,6 +36,126 @@ class IndexTest(unittest.TestCase):
         self.p.with_name("Two.md").unlink()
         self.assertEqual(self.v.status()["chunks"], 0)
 
+    def test_persistent_manifest_and_paging(self):
+        self.p.write_bytes(b"match")
+        other = self.p.with_name("Two.md")
+        other.write_bytes(b"match")
+        first = self.v.search("match", 1)
+        fresh = Vault(self.v.root)
+        fresh.index = self.v.index
+        with patch.object(fresh, "_read", side_effect=AssertionError("unexpected read")):
+            second = fresh.search("match", 1, offset=1)
+        self.assertEqual(first["generation"], second["generation"])
+        self.assertEqual([p["results"][0]["path"] for p in (first, second)], ["One.md", "Two.md"])
+        self.assertTrue(first["has_more"])
+        self.assertFalse(second["has_more"])
+        self.assertEqual(second["hashed"], 0)
+        other.write_bytes(b"updated match")
+        page = self.v.search("updated")
+        self.assertNotEqual(page["generation"], first["generation"])
+        self.assertEqual(page["hashed"], 1)
+
+    def test_missed_change_and_forced_reconciliation(self):
+        self.p.write_bytes(b"first")
+        before = self.p.stat()
+        start = time.time()
+        with patch("brain.vault._stamp", return_value="unchanged"):
+            first = self.v.status()
+            self.p.write_bytes(b"later")
+            os.utime(self.p, ns=(before.st_atime_ns, before.st_mtime_ns))
+            stale = self.v.search("first")
+            self.assertEqual(stale["freshness"], "stat-scan")
+            self.assertNotEqual(stale["results"][0]["version"], self.v.read("One.md")["version"])
+            with patch("brain.index.time.time", return_value=start + RECONCILE_SECONDS + 5):
+                page = self.v.search("later")
+                self.assertEqual(page["freshness"], "hash-scan")
+                self.assertNotEqual(page["generation"], first["generation"])
+                self.assertEqual(page["results"][0]["version"], self.v.read("One.md")["version"])
+                self.p.write_bytes(b"third")
+                self.assertEqual(self.v.status(refresh=True)["updated"], 1)
+                self.assertFalse(self.v.search("later")["results"])
+
+    def test_cache_recovery_and_vault_identity(self):
+        self.p.write_bytes(b"original")
+        self.v.index.write_bytes(b"not a database" * 80)
+        page = self.v.search("original")
+        self.assertTrue(page["recovered"])
+        self.assertEqual(len(list(self.v.index.parent.glob("test.db.corrupt-*"))), 1)
+        hit, = page["results"]
+        self.assertEqual(hit["workspace_id"], "local")
+        self.assertEqual(hit["vault_id"], self.v.read("One.md")["vault_id"])
+        with sqlite3.connect(self.v.index) as db:
+            db.execute("PRAGMA user_version=1")
+        db.close()
+        self.assertEqual(self.v.status()["updated"], 1)
+        root = self.v.root.with_name("another")
+        root.mkdir()
+        other = Vault(root)
+        other.index = self.v.index
+        (root / "One.md").write_bytes(b"unrelated")
+        self.assertFalse(other.search("original")["results"])
+        self.assertNotEqual(other.read("One.md")["vault_id"], hit["vault_id"])
+        self.assertFalse(self.v.search("unrelated")["results"])
+
+    def test_incomplete_schema_and_interrupted_publish(self):
+        from brain import cache
+
+        self.p.write_bytes(b"original")
+        self.v.status()
+        db = sqlite3.connect(self.v.index)
+        self.addCleanup(db.close)
+        db.execute("DROP TABLE manifest")
+        self.assertEqual(self.v.status()["updated"], 1)
+        self.p.write_bytes(b"replacement")
+
+        initialize = cache.initialize
+
+        def interrupt(connection):
+            initialize(connection)
+            raise KeyboardInterrupt
+
+        with patch.object(cache, "initialize", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.v.status(rebuild=True)
+        self.assertEqual(db.execute("SELECT body FROM chunks").fetchone(), ("original",))
+        self.assertEqual(self.v.status(rebuild=True)["health"], "ok")
+        self.assertTrue(self.v.search("replacement")["results"])
+
+    def test_unavailable_change_time_and_unreadable_note(self):
+        self.p.write_bytes(b"match")
+        with patch("brain.vault._stamp", side_effect=OSError):
+            self.assertTrue(self.v.search("match")["results"])
+            with patch.object(self.v, "_read", side_effect=PermissionError):
+                page = self.v.search("match")
+                self.assertFalse(page["results"])
+                self.assertEqual((page["deleted"], page["skipped_notes"]), (1, 1))
+
+    @patch("brain.vault._stamp", return_value="unchanged")
+    def test_checkpoint_scope_and_supersession(self, _stamp):
+        folder = self.v.root / "Projects" / "Demo"
+        folder.mkdir(parents=True)
+        header = ("---\nschema: memora-checkpoint/v1\nproject: Demo\ntype: checkpoint\n"
+                  "timestamp: 2026-01-01T00:00:00Z\nstatus: current\n---\n")
+        old = folder / "Old.md"
+        old.write_text(header + "obsolete")
+        self.assertTrue(self.v.context("demo")["results"])
+        current = folder / "Current.md"
+        current.write_text(header + "verified evidence")
+        conflict = self.v.context("Demo")
+        self.assertTrue(conflict["checkpoint_conflict"])
+        self.assertFalse(conflict["results"])
+        old.write_text(header.replace("current", "superseded") + "obsolete")
+        (folder / "Invalid.md").write_text(header.replace("2026-", "bad-") + "invalid")
+        (folder / "Wrong.md").write_text(header.replace("Demo", "Other") + "wrong project")
+        hit, = self.v.context("demo")["results"]
+        self.assertEqual(hit["path"], "Projects/Demo/Current.md")
+        self.assertEqual(hit["version"], self.v.read(hit["path"])["version"])
+        self.assertFalse(self.v.context("other")["results"])
+        self.assertFalse(self.v.search("wrong", project="other")["results"])
+        self.assertFalse(self.v.context("demo", "obsolete")["results"])
+        self.assertTrue(self.v.search("obsolete", project="Demo")["results"])
+        current.unlink()
+        self.assertFalse(self.v.context("demo")["results"])
+
     def test_metadata(self):
         self.p.write_text("---\nproject: Demo\ntags: [Tech, data]\ntype: ADR\n---\n"
                           "# First\nEnglish\n## Escolha\nConfirmação #api [[Target|link]]", encoding="utf8")
@@ -49,6 +171,8 @@ class IndexTest(unittest.TestCase):
         with ThreadPoolExecutor(4) as pool:
             pages = list(pool.map(lambda i: self.v.search("word", 1, offset=i%2), range(8)))
         self.assertEqual([p["results"][0]["heading"] for p in pages], ["A","B"]*4)
+        self.assertEqual(len({page["generation"] for page in pages}), 1)
+        self.assertEqual(sum(page["hashed"] for page in pages), 1)
 
     def test_rollback(self):
         self.p.write_bytes(b"old")

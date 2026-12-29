@@ -18,6 +18,9 @@ class VaultTest(unittest.TestCase):
         (self.root / "private" / "secret.md").write_text("hidden keyword", encoding="utf-8")
         (self.root / "secret.txt").write_text("not Markdown", encoding="utf-8")
         self.vault = Vault(self.root)
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.vault.index = Path(cache.name) / "test.db"
 
     def test_list_excludes_private_and_non_markdown(self):
         self.assertEqual(self.vault.paths(), ["Other.md", "Projects/Decision.md"])

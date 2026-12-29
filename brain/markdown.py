@@ -1,5 +1,6 @@
 """Extract a bounded subset of Obsidian metadata without executing YAML tags."""
 import re
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
 import yaml
@@ -25,6 +26,22 @@ def fields(lines):
     return {}, 0
 
 
+def _checkpoint(data):
+    # A checkpoint is eligible for project context only with explicit, matching
+    # scope and a v1 UTC timestamp. Historical notes remain searchable by path.
+    timestamp = data.get("timestamp")
+    if (data.get("type") != "checkpoint" or data.get("schema") != "memora-checkpoint/v1"
+            or data.get("status") != "current" or not isinstance(timestamp, str)):
+        return ""
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return ""
+    if parsed.tzinfo != timezone.utc:
+        return ""
+    return parsed.isoformat()
+
+
 def parse(path, text):
     lines = text.splitlines()
     data, skip = fields(lines)
@@ -32,6 +49,12 @@ def parse(path, text):
     fallback = parts[1] if len(parts) > 2 and parts[0].lower() in ("projects", "01-projects") else ""
     project = data.get("project") or fallback
     kind = data.get("type", "")
+    checkpoint = ""
+    if isinstance(kind, str) and kind.casefold() == "checkpoint":
+        if fallback and data.get("project") == fallback:
+            checkpoint = _checkpoint(data)
+        else:
+            project = ""  # A conflicting declaration must not cross project filters.
     raw = data.get("tags", [])
     if isinstance(raw, str):
         raw = re.split(r"[,\s]+", raw)
@@ -63,4 +86,4 @@ def parse(path, text):
               for a, end, h in sections for i in range(a, end, 40)]
     return (project.casefold() if isinstance(project, str) else "",
             kind.casefold() if isinstance(kind, str) else "",
-            sorted(tags), sorted(links), chunks)
+            sorted(tags), sorted(links), chunks, checkpoint)

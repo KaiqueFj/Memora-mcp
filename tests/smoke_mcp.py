@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import os
+import tempfile
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -17,8 +18,8 @@ def payload(result):
     return json.loads(result.content[0].text)
 
 
-async def run():
-    env = dict(os.environ, BRAIN_VAULT=str(ROOT / "demo-vault"))
+async def run(cache):
+    env = dict(os.environ, BRAIN_VAULT=str(ROOT / "demo-vault"), LOCALAPPDATA=cache)
     params = StdioServerParameters(command=sys.executable,
                                    args=[str(ROOT / "server.py")], env=env)
     async with stdio_client(params) as (read, write):
@@ -30,6 +31,12 @@ async def run():
             assert all(t.annotations.readOnlyHint for t in tools.tools)
             context = payload(await session.call_tool("get_project_context", {"project":"AtendeFlow"}))
             assert len(context["results"]) == 2 and "AMBER-ORCHID-731" in str(context), context
+            hit = context["results"][0]
+            assert hit["path"] == "01-Projects/AtendeFlow/Current-State.md" and hit["checkpoint_utc"]
+            checkpoint = payload(await session.call_tool("read_note", {"path": hit["path"]}))
+            assert checkpoint["version"] == hit["version"]
+            assert "15 Memora tests" in checkpoint["text"] and "remains unverified" in checkpoint["text"]
+            assert "AMBER-ORCHID-731" in context["results"][1]["excerpt"]
             listing = payload(await session.call_tool("list_notes", {"folder": "01-Projects/AtendeFlow"}))
             assert listing["total"] == 2, listing
             result = payload(await session.call_tool("search_notes", {"query": "stale confirmation", "folder": "01-Projects/AtendeFlow"}))
@@ -43,4 +50,5 @@ async def run():
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(run(directory))
