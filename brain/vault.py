@@ -7,6 +7,7 @@ import os
 import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from . import documents as formats
 from . import index
 from .markdown import excerpt
 
@@ -59,11 +60,28 @@ class HiddenPath(ValueError):
 
 
 class Vault:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, documents=()):
         self._check_path(root, root=True)
         self.root = root.resolve(strict=True)
         self.vault_id = hashlib.sha256(str(self.root).encode()).hexdigest()
-        self.index = index.location(self.vault_id)
+        if not isinstance(documents, (list, tuple)) or len(documents) > 6:
+            raise ValueError("Select up to six exact project document paths")
+        for path in documents:
+            if not isinstance(path, str) or not path.isprintable() or len(path.encode()) > 512:
+                raise ValueError("Invalid document path")
+            parts = self._parts(path)
+            if (
+                len(parts) < 3
+                or parts[0].casefold() not in ("projects", "01-projects")
+                or not path.casefold().endswith((".pdf", ".docx"))
+                or parts[-1].startswith("~$")
+                or any(c in path for c in "*?[]")
+            ):
+                raise ValueError("Select exact PDF or DOCX files under a project")
+        self.documents = frozenset(documents)
+        if any(path.casefold().endswith(".pdf") for path in self.documents):
+            formats.check_pdf()
+        self.index = index.location(self.vault_id + ("-documents-v1" if self.documents else ""))
         self.hybrid = None
         if not self.root.is_dir():
             raise ValueError("Vault root must be a directory")
@@ -119,20 +137,28 @@ class Vault:
         if directory:
             if not resolved.is_dir():
                 raise ValueError("Not a directory")
-        elif not resolved.is_file() or resolved.suffix.casefold() != ".md":
-            raise ValueError("Only Markdown notes are supported")
+        elif not resolved.is_file() or (
+            resolved.suffix.casefold() != ".md"
+            and (
+                relative not in self.documents
+                or resolved.relative_to(self.root).as_posix() != relative
+            )
+        ):
+            raise ValueError("Only Markdown and selected project documents are supported")
         return resolved
 
-    def _read(self, relative: str) -> tuple[str, str, int]:
+    def _read(self, relative: str) -> tuple[str | bytes, str, int]:
         path = self._resolve(relative)
+        maximum = formats.MAX_FILE if relative in self.documents else MAX_FILE_BYTES
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
             if info.st_nlink != 1:
                 raise ValueError("Hard links are not allowed")
-            data = stream.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
+            data = stream.read(maximum + 1)
+        if len(data) > maximum:
             raise ValueError("Note exceeds the supported size")
-        return data.decode("utf-8-sig"), hashlib.sha256(data).hexdigest(), info.st_mtime_ns
+        content = data if relative in self.documents else data.decode("utf-8-sig")
+        return content, hashlib.sha256(data).hexdigest(), info.st_mtime_ns
 
     def manifest(self, folder: str = "") -> dict[str, str]:
         self._check_path(self.root, root=True)
@@ -154,16 +180,19 @@ class Vault:
                     continue
             dirs[:] = safe_dirs
             for name in sorted(files):
-                if not name.casefold().endswith(".md"):
+                markdown = name.casefold().endswith(".md")
+                if not markdown and not self.documents:
                     continue
                 relative = (parent_path / name).relative_to(self.root).as_posix()
+                if not markdown and relative not in self.documents:
+                    continue
                 try:
                     self._parts(relative)
                     info = self._check_path(parent_path / name)
                     if (
                         stat.S_ISREG(info.st_mode)
                         and info.st_nlink == 1
-                        and info.st_size <= MAX_FILE_BYTES
+                        and info.st_size <= (MAX_FILE_BYTES if markdown else formats.MAX_FILE)
                     ):
                         try:
                             found[relative] = _stamp(parent_path / name, info)
@@ -175,14 +204,39 @@ class Vault:
         return found
 
     def paths(self, folder: str = "") -> list[str]:
-        return sorted(self.manifest(folder))
+        manifest = self.manifest(folder)
+        if self.documents:
+            available = index.document_units(self)["paths"]
+            return sorted((manifest.keys() - self.documents) | (manifest.keys() & available))
+        return sorted(manifest)
 
     def identity(self, path: str) -> dict:
         return dict(workspace_id="local", vault_id=self.vault_id, path=path)
 
     def read(
-        self, relative: str, start_line: int = 1, line_count: int = 80, char_offset: int = 0
+        self,
+        relative: str,
+        start_line: int = 1,
+        line_count: int = 80,
+        char_offset: int = 0,
+        *,
+        page: int | None = None,
+        paragraph: int | None = None,
     ) -> dict:
+        if relative in self.documents:
+            pdf = relative.casefold().endswith(".pdf")
+            number, other = (page, paragraph) if pdf else (paragraph, page)
+            if (
+                type(number) is not int
+                or not 1 <= number <= (formats.MAX_PAGES if pdf else formats.MAX_PARAGRAPHS)
+                or other is not None
+                or start_line != 1
+                or line_count != 80
+            ):
+                raise ValueError("Specify only a PDF page or DOCX paragraph, starting at 1")
+            return index.document_units(self, relative, number, char_offset)
+        if page is not None or paragraph is not None or not relative.casefold().endswith(".md"):
+            raise ValueError("Document is not selected")
         if start_line < 1 or not 1 <= line_count <= 200:
             raise ValueError("Invalid line range")
         text, checksum, _ = self._read(relative)

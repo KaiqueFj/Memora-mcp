@@ -32,6 +32,8 @@ Try `observability` to find what the team decided to log. Type `/checkpoint` to 
 
 [Set up Codex, Claude Code, Gemini CLI or Grok Build](docs/technical-notes.md#local-mcp-clients) with the same local server and fictional notes. You can check the tools for free before starting a model session.
 
+You can also [search selected PDFs and Word documents offline](docs/technical-notes.md#local-pdf-and-docx) and check the cited page or paragraph.
+
 ### Optional AI demo with Codex
 
 With a signed-in Codex CLI and PowerShell on Windows, run these commands from the repository. This step sends fictional context to Codex and uses your account allowance.
