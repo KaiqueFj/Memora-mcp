@@ -1,13 +1,12 @@
 """Stat-first retrieval over a versioned, per-vault FTS5 index."""
 import json
 import os
-import re
 import time
 import uuid
 from pathlib import Path
 
 from . import cache
-from .markdown import parse
+from .markdown import citation, parse, search_terms
 
 RECONCILE_SECONDS = 300
 
@@ -99,9 +98,7 @@ def run(vault, *, rebuild=False, force=False, query=None, limit=5, folder="", pr
         raise ValueError("Invalid pagination")
     if folder:
         folder = vault._resolve(folder, directory=True).relative_to(vault.root).as_posix() + "/"
-    terms = re.findall(r"[^\W_]+", (query or "")[:300])[:24]
-    if query is not None and not terms and (not context or query):
-        raise ValueError("Provide at least one search term")
+    terms = search_terms(query, context)
 
     def retrieve(db, state):
         stats = refresh(vault, db, state, force, project.casefold() if context else "")
@@ -151,12 +148,8 @@ def run(vault, *, rebuild=False, force=False, query=None, limit=5, folder="", pr
             if remaining:
                 remaining -= 1
                 continue
-            results.append(dict(**vault.identity(p), checkpoint_utc=checkpoint or None,
-                                start_line=a, end_line=b, heading=h[:512],
-                                excerpt=s[:1200], version=v, modified_ns=str(m),
-                                project=proj[:256], note_type=k[:128],
-                                tags=[x[:128] for x in json.loads(t)[:16]],
-                                links=[x[:256] for x in json.loads(l)[:12]]))
+            results.append(citation(vault.identity(p), a, b, h, s, v, m, proj, k,
+                                    json.loads(t), json.loads(l), checkpoint))
             if len(results) > limit:
                 break
         return dict(stats, query=query[:300], method="keyword-fts5", source="index",

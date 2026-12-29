@@ -1,0 +1,6 @@
+-r requirements.txt
+fastapi==0.170.1
+psycopg[binary]==3.3.11
+PyJWT[crypto]==2.15.1
+httpx==0.29.0
+uvicorn==0.58.0

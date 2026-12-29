@@ -40,4 +40,6 @@ The demo uses fictional notes, so you can explore the project without connecting
 
 For more details on the index, configuration and limitations, check the [technical notes](docs/technical-notes.md).
 
+Try the optional [local PostgreSQL and HTTP MCP demo](docs/technical-notes.md#remote-read-replica-synthetic-development-only) with synthetic notes.
+
 ### That's all folks :D

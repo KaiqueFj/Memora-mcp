@@ -7,6 +7,7 @@ import stat
 from pathlib import Path, PureWindowsPath, PurePosixPath
 
 from . import index
+from .markdown import excerpt
 
 MAX_FILE_BYTES = 256 * 1024
 EXCLUDED = {"private", "secrets", "credentials", "99-archive"}
@@ -152,18 +153,13 @@ class Vault:
         if start_line < 1 or not 1 <= line_count <= 200:
             raise ValueError("Invalid line range")
         text, checksum, _ = self._read(relative)
-        lines = text.splitlines()
-        start = start_line - 1
-        end = min(start + line_count, len(lines))
-        if start > len(lines):
-            raise ValueError("Start line exceeds note length")
-        body = "\n".join(lines[start:end])
-        # Return a bounded response, and state that the requested page was clipped.
-        clipped = len(body) > 12000
-        return {**self.identity(relative), "version": checksum, "start_line": start_line,
-                "end_line": end, "total_lines": len(lines), "text": body[:12000],
-                "truncated": clipped or end < len(lines)}
+        return excerpt(self.identity(relative), text, checksum, start_line, line_count)
 
+    def listing(self, folder, limit, offset):
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("Limit must be between 1 and 100")
+        paths = self.paths(folder)
+        return {"paths": paths[offset:offset+limit], "total": len(paths), "truncated": len(paths) > offset + limit}
 
     def search(self, query: str, limit=5, folder="", **filters):
         return index.run(self, query=query, limit=limit, folder=folder, **filters)

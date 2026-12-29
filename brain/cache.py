@@ -1,4 +1,5 @@
 """Lifecycle of the disposable SQLite index, including cross-process recovery."""
+import errno
 import os
 import sqlite3
 import time
@@ -13,15 +14,24 @@ class CorruptCache(sqlite3.DatabaseError):
     """SQLite could open the cache but reported an integrity failure."""
 
 
+class LockBusy(TimeoutError):
+    pass
+
+
 @contextmanager
-def _exclusive(file):
+def exclusive(file, *, wait=True):
     # The lock must survive closing and replacing a corrupt database. Never
     # unlink the lock file. The OS releases the byte-range lock on process exit.
     with file.with_name(file.name + ".lock").open("a+b") as stream:
         if os.name == "nt":
             import msvcrt
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if not wait and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise LockBusy from exc
+                raise
         else:
             import fcntl
             deadline = time.monotonic() + LOCK_SECONDS
@@ -30,6 +40,8 @@ def _exclusive(file):
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    if not wait:
+                        raise LockBusy from None
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Index busy")
                     time.sleep(0.05)
@@ -68,7 +80,7 @@ def access(vault, operation, *, check, rebuild):
     if file.is_relative_to(vault.root):
         raise ValueError("Index must be outside vault")
     file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _exclusive(file):
+    with exclusive(file):
         for attempt in range(2):
             try:
                 with closing(sqlite3.connect(file, timeout=LOCK_SECONDS)) as db:
