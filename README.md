@@ -1,45 +1,43 @@
 # Memora
 
-Memora connects your Obsidian vault to AI assistants through MCP. The idea is simple: keep your knowledge in one place and let your coding assistant find the context it needs without having to explain everything again.
+Memora lets an AI assistant pick up a project from your Markdown notes. Search decisions, check the source and resume from a reviewed checkpoint. Notes stay editable in Obsidian and Memora reads them locally.
 
-## Technologies used
+## Try it for free
 
-- Python
-- SQLite (FTS5)
-- Model Context Protocol (MCP)
-- Obsidian
+With Git and Python 3.11+ installed, run these commands in a terminal. Use `python3` if that's the name of your Python command.
 
-## Features
+```sh
+git clone https://github.com/KaiqueFj/Memora-mcp.git
+cd Memora-mcp
+python demo.py
+```
 
-- Search and read notes directly from an Obsidian vault
-- Retrieve project decisions and technical context
-- Filter notes by project, type and tags
-- Refresh changed notes and periodically recheck file contents
-- Resume a project from a reviewed [Markdown checkpoint](docs/technical-notes.md#project-checkpoints)
-- Return relevant passages with their original sources
-- Run locally with read-only access to notes
+The first run creates an isolated environment under `build/` and downloads PyYAML. After that you can run it offline. No AI account, Obsidian, Docker or personal vault required.
 
-## How to install?
+You’ll see an example from AtendeFlow, a fictional booking project.
 
-With Python 3.11+ installed, open a terminal in the cloned repository and run the following commands in PowerShell:
+```text
+What happens when an old booking confirmation arrives?
+Top keyword match for 'stale confirmation':
+
+... When an old confirmation arrives after a replacement proposal, reject it as stale.
+A replay of the valid confirmation must resolve to the same appointment identifier.
+The fictional regression case is called AMBER-ORCHID-731.
+Source: 01-Projects/AtendeFlow/Decisions.md (lines 5-11)
+```
+
+Try `observability` to find what the team decided to log. Type `/checkpoint` to see the open issue and next step, then `/quit` to leave. The playground searches the bundled notes by keyword and quotes matching passages. You can [inspect the source](demo-vault/01-Projects/AtendeFlow/Decisions.md) or open `demo-vault` in Obsidian.
+
+## Optional AI demo with Codex
+
+With a signed-in Codex CLI and PowerShell on Windows, run these commands from the repository. This step sends fictional context to Codex and uses your account allowance.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-## How to use?
-
-Open `demo-vault` as a separate vault in Obsidian and try the integration with Codex:
-
-```powershell
 .\run-demo.ps1 -Codex
 ```
 
-The demo uses fictional notes, so you can explore the project without connecting your personal vault.
-
-For more details on the index, configuration and limitations, check the [technical notes](docs/technical-notes.md).
-
-Try the optional [local PostgreSQL and HTTP MCP demo](docs/technical-notes.md#remote-read-replica-synthetic-development-only) with synthetic notes.
+For a [fresh chat handoff](docs/technical-notes.md#local-handoff-for-a-fresh-session), preview a checkpoint locally and use MCP for follow-up questions. See the [technical notes](docs/technical-notes.md) for indexing, read-only tools and the optional PostgreSQL replica.
 
 ### That's all folks :D

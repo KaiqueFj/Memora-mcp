@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from brain.vault import Vault, MAX_FILE_BYTES
 from brain.index import RECONCILE_SECONDS
+from brain.handoff import checkpoint
 
 
 class IndexTest(unittest.TestCase):
@@ -155,6 +156,35 @@ class IndexTest(unittest.TestCase):
         self.assertTrue(self.v.search("obsolete", project="Demo")["results"])
         current.unlink()
         self.assertFalse(self.v.context("demo")["results"])
+
+    def test_handoff(self):
+        folder = self.v.root / "Projects" / "Demo"
+        folder.mkdir(parents=True)
+        path = folder / "Current-State.md"
+        header = ("---\nschema: memora-checkpoint/v1\nproject: Demo\ntype: checkpoint\n"
+                  "timestamp: 2026-01-01T00:00:00Z\nstatus: current\n---\n")
+        (folder / "Decisions.md").write_text("unrelated")
+        with self.assertRaisesRegex(ValueError, "No current"):
+            checkpoint(self.v, "Demo")
+        path.write_text(header + "first")
+        first = checkpoint(self.v, "Demo")
+        path.write_text(header + "replacement")
+        result = checkpoint(self.v, "demo")
+        self.assertEqual(result["text"], header + "replacement")
+        self.assertEqual(result["path"], "Projects/Demo/Current-State.md")
+        self.assertEqual((result["start_line"], result["end_line"]), (1, 8))
+        self.assertNotEqual(first["version"], result["version"])
+        with patch.object(self.v, "read", return_value=first):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                checkpoint(self.v, "Demo")
+        with self.assertRaisesRegex(ValueError, "No current"):
+            checkpoint(self.v, "Other")
+        path.write_text(header + "x" * 12001)
+        with self.assertRaisesRegex(ValueError, "limit"):
+            checkpoint(self.v, "Demo")
+        (folder / "Second.md").write_text(header + "second")
+        with self.assertRaisesRegex(ValueError, "Competing"):
+            checkpoint(self.v, "Demo")
 
     def test_metadata(self):
         self.p.write_text("---\nproject: Demo\ntags: [Tech, data]\ntype: ADR\n---\n"
