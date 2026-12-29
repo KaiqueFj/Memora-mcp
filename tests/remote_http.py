@@ -416,12 +416,14 @@ class Integration(unittest.TestCase):
                 )
             self.start()
             start = time.perf_counter()
-            context, note, listing = self.call(
+            context, note, listing, unfiltered = self.call(
                 ("get_project_context", {"project": "Demo", "query": "sapphire"}),
                 ("read_note", {"path": CHECKPOINT}),
                 ("list_notes", {}),
+                ("get_project_context", {"project": "Demo"}),
             )
             hit = context["results"][0]
+            self.assertEqual(unfiltered["results"], [hit])
             self.assertEqual(hit["path"], CHECKPOINT)
             self.assertEqual((hit["start_line"], hit["end_line"]), (8, 9))
             self.assertIn("sapphire", hit["excerpt"])

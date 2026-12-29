@@ -114,6 +114,7 @@ class Reader:
                 SELECT d.path,d.version,d.modified,d.project,d.kind,d.tags,d.links,d.checkpoint,
                        s.doc_id,s.revision,s.first_line,s.last_line,s.heading,left(s.excerpt,1200) AS snippet,
                        (%(context)s AND kind='checkpoint') AS priority,
+                       (%(context)s AND %(terms)s='' AND kind='checkpoint' AND heading<>'') AS headed,
                        ts_rank(keywords,q) AS rank,
                        (%(context)s AND (kind IN ('adr','decision') OR heading ILIKE 'ADR%%'
                                         OR path ILIKE '%%/Decisions.md')) AS decision,
@@ -127,8 +128,8 @@ class Reader:
                   AND (%(tag)s='' OR %(tag)s=ANY(tags))
                   AND (NOT %(context)s OR kind<>'checkpoint' OR (checkpoint<>'' AND NOT %(conflict)s))
             ), ranked AS (
-                SELECT *,row_number() OVER (PARTITION BY doc_id ORDER BY rank DESC,decision DESC,
-                                            size DESC,first_line) AS rn FROM hits
+                SELECT *,row_number() OVER (PARTITION BY doc_id ORDER BY rank DESC,headed DESC,
+                                            decision DESC,size DESC,first_line) AS rn FROM hits
             )
             SELECT * FROM ranked WHERE NOT %(context)s OR rn=1
             ORDER BY priority DESC,rank DESC,decision DESC,size DESC,path COLLATE "C",first_line
