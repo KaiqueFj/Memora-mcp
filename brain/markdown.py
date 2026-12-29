@@ -87,3 +87,35 @@ def parse(path, text):
     return (project.casefold() if isinstance(project, str) else "",
             kind.casefold() if isinstance(kind, str) else "",
             sorted(tags), sorted(links), chunks, checkpoint)
+
+
+def search_terms(query, context):
+    terms = re.findall(r"[^\W_]+", (query or "")[:300])[:24]
+    if query is not None and not terms and (not context or query):
+        raise ValueError("Provide at least one search term")
+    return terms
+
+
+def excerpt(identity, text, checksum, start_line, line_count):
+    if start_line < 1 or not 1 <= line_count <= 200:
+        raise ValueError("Invalid line range")
+    lines = text.splitlines()
+    start = start_line - 1
+    end = min(start + line_count, len(lines))
+    if start > len(lines):
+        raise ValueError("Start line exceeds note length")
+    body = "\n".join(lines[start:end])
+    # Return a bounded response, and state that the requested page was clipped.
+    clipped = len(body) > 12000
+    return {**identity, "version": checksum, "start_line": start_line,
+            "end_line": end, "total_lines": len(lines), "text": body[:12000],
+            "truncated": clipped or end < len(lines)}
+
+
+def citation(identity, first, last, heading, text, version, modified, project, kind, tags, links, checkpoint):
+    return dict(**identity, checkpoint_utc=checkpoint or None,
+                start_line=first, end_line=last, heading=heading[:512],
+                excerpt=text[:1200], version=version, modified_ns=str(modified),
+                project=project[:256], note_type=kind[:128],
+                tags=[x[:128] for x in tags[:16]],
+                links=[x[:256] for x in links[:12]])
