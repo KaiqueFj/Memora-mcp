@@ -351,6 +351,8 @@ class Integration(unittest.TestCase):
             ("list_notes", dict(folder="missing")),
             ("get_project_context", dict(project="Demo")),
             ("read_note", dict(path="a.md", start_line=4)),
+            ("read_note", dict(path="a.md", page=1)),
+            ("read_note", dict(path="Projects/A/x.docx", paragraph=1)),
             ("read_note", dict(path="a.md", start_line=2, char_offset=12001)),
             ("search_notes", dict(query="x" * 301)),
             ("search_notes", dict(query="auth", tag="##")),
@@ -366,7 +368,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(last["version"], sha256(body.encode()).hexdigest())
         self.assertEqual((empty["start_line"], empty["end_line"]), (0, 0))
         self.assertFalse(folder["results"] or listing["paths"] or context["results"])
-        self.assertEqual(errors, [None] * 5)
+        self.assertEqual(errors, [None] * 7)
 
     def test_hidden_withdrawal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -724,7 +726,15 @@ runpy.run_module('brain.publisher', run_name='__main__')
             (root / "private").mkdir()
             (root / "private" / "x.md").write_text("hidden")
             args = (Path(tmp) / "state.sqlite", self.base, self.vault, self.device)
-            for invalid in [None, ["private/x.md"], [".hidden.md"], ["../x.md"], ["*"]]:
+            for invalid in [
+                None,
+                ["private/x.md"],
+                [".hidden.md"],
+                ["../x.md"],
+                ["Projects/A/x.pdf"],
+                ["Projects/A/x.docx"],
+                ["*"],
+            ]:
                 with self.assertRaises(ValueError):
                     publisher.publish(root, invalid, *args)
             with patch.object(

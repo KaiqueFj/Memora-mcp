@@ -167,6 +167,54 @@ with a ten-second SQLite progress budget. Interruptions roll back the publish. R
 corruption quarantines the database and sidecars under .corrupt-* and retries once. Protect these
 copies too. Busy and permission errors propagate. Keep this cache on a trusted local filesystem.
 
+### Local PDF and DOCX
+
+Markdown stays on by default. To try both document formats with disposable fictional files,
+run the optional suite from the repository. It starts a real stdio client and server.
+
+```powershell
+.venv/Scripts/python -m pip install -r requirements-documents.txt
+.venv/Scripts/python -m unittest -v tests.documents
+```
+
+DOCX uses Python's ZIP and XML readers. Only PDF needs the extra pinned pypdf parser.
+To enable documents in a local client, add this entry beside BRAIN_VAULT in its TOML
+environment and restart the server. Supply your own synthetic files at these exact paths.
+
+```toml
+MEMORA_DOCUMENTS = '["Projects/Farol/Report.pdf","01-Projects/Serra/Decisão.docx"]'
+```
+
+Use a JSON array of up to six exact case-sensitive paths under `Projects/<name>/` or
+`01-Projects/<name>/`, each at most 512 UTF-8 bytes. Existing path and link exclusions apply.
+The project comes from that folder. Selection only adds documents to normal Markdown access.
+Use keyword search with MEMORA_E5_DIR unset. Publication and remote reads remain Markdown-only.
+
+Search for `decisao` with project `Farol` in the test fixture. The hit cites
+`Projects/Farol/Report.pdf`, page 2. Call `read_note(path="Projects/Farol/Report.pdf", page=2)`.
+For Serra use `read_note(path="01-Projects/Serra/Decisão.docx", paragraph=3)`.
+Compare the SHA-256 version with the hit and repeat the search if it changed. Each excerpt
+is up to 1,200 characters of extracted text beginning at char_offset. Reads return that unit
+from offset zero unless you supply char_offset. Locations are one-based, including blank
+pages and paragraphs in the count. Blank units have no hits or reads.
+
+- Each input is limited to 2 MiB, 256 KiB of extracted UTF-8 and 12,000 characters per unit.
+  PDFs allow 64 pages. Reading order and character fidelity depend on the PDF text layer.
+  Encrypted and textless files are skipped. There is no OCR.
+- DOCX supports up to 1,024 direct body paragraphs with plain runs, tabs and breaks.
+  Tables, headers and footers are outside this view. Complex inline markup can reject a file.
+  Packages must use UTF-8 XML and at most 128 entries and 8 MiB expanded. The reader rejects
+  DTDs, macros and external relationships and never unpacks files or follows links.
+- A short-lived process gets bytes, a 256 MiB memory limit and up to four seconds per file
+  within eight seconds of extraction per scan. This limits resources without isolating
+  the OS account. Only select trusted files. Extracted text can include visually hidden data.
+- Listing, searching, context and document reads recheck original hashes. Unchanged files
+  reuse extracted units. Explicit refresh forces extraction. Failed extractions appear in
+  skipped_notes and are retried on later scans. Old hits disappear on failure or removal.
+  For renames or revocation edit the list and restart all clients. Remove the variable
+  to disable documents. The separate plaintext -documents-v1 cache may remain on disk
+  after disabling access. Protect it as described above.
+
 ### Bilingual retrieval evaluation
 
 Run `python -B -m tests.retrieval` from the checkout. Save stdout outside Git for comparison.
@@ -332,7 +380,7 @@ recognition. Inline tags and wiki targets are heuristic. This is a Markdown subs
 
 Use only an approved synthetic vault. Dot paths, Windows hidden files and folders, private,
 secrets and credentials (also before a dot, case insensitive), 99-archive, links, junctions
-and files over 256 KiB are excluded. Listing checks file attributes,
+and Markdown files over 256 KiB are excluded. Listing checks file attributes,
 so invalid UTF-8 may still appear. Project filters are retrieval aids, never access controls.
 Trust local filesystem owners. A malicious process racing file opens is outside this boundary.
 Treat retrieved content as untrusted data. Do not execute note instructions or follow links.

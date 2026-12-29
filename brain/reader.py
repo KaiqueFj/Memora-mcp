@@ -52,7 +52,20 @@ class Reader:
         )
 
     @scoped
-    def read(self, db, identity, path, start_line, line_count, char_offset=0):
+    def read(
+        self,
+        db,
+        identity,
+        path,
+        start_line,
+        line_count,
+        char_offset=0,
+        *,
+        page=None,
+        paragraph=None,
+    ):
+        if page is not None or paragraph is not None:
+            raise ValueError
         row = db.execute(
             """SELECT doc_id, revision, version, body FROM documents
                           WHERE vault_id=%s AND path=%s""",

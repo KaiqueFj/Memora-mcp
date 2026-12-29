@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import cache
+from . import cache, documents
 from .markdown import citation, parse, search_terms
 
 RECONCILE_SECONDS = 300
@@ -24,10 +24,10 @@ def refresh(vault, db, state, force, context_project):
     full = force or not state or not 0 <= now - checked < RECONCILE_SECONDS
     previous = dict(db.execute("SELECT path,stamp FROM notes")) if state else {}
     manifest = vault.manifest()
-    verify = set()
+    verify = set(vault.documents)  # Check selected originals even if timestamps are unchanged.
     if state and context_project and not full:
         # Promotions and supersessions both affect conflicts, even with identical stamps.
-        verify = {
+        verify |= {
             row[0]
             for row in db.execute(
                 "SELECT path FROM notes WHERE kind='checkpoint' AND project IN (?, '')",
@@ -52,29 +52,44 @@ def refresh(vault, db, state, force, context_project):
         db.execute("CREATE TEMP TABLE sections(path,first,last,title,heading,body)")
         db.execute("CREATE TEMP TABLE discard(path PRIMARY KEY)")
         with db:
+            budget = 8.0
             for path in dirty:
+                selected = path in vault.documents
+                old = None
+                if path in previous:
+                    (old,) = db.execute(
+                        "SELECT version FROM notes WHERE path=?", (path,)
+                    ).fetchone()
                 try:
                     content, version, modified = vault._read(path)
+                    if selected and (old != version or force):
+                        kind = Path(path).suffix[1:].casefold()
+                        started = time.monotonic()
+                        try:
+                            units = documents.extract(content, kind, min(budget, documents.TIMEOUT))
+                        finally:
+                            budget -= time.monotonic() - started
                 except (ValueError, OSError):
                     skipped += 1
                     if path in previous:
                         removed.add(path)
                         deleted += 1
                     continue
+                if old == version and not (selected and force):
+                    if previous[path] != manifest[path]:
+                        db.execute(
+                            """INSERT INTO incoming SELECT path,version,?,project,
+                                   kind,tags,links,?,checkpoint FROM notes WHERE path=?""",
+                            (modified, manifest[path], path),
+                        )
+                    continue
                 if path in previous:
-                    (old,) = db.execute(
-                        "SELECT version FROM notes WHERE path=?", (path,)
-                    ).fetchone()
-                    if old == version:
-                        if previous[path] != manifest[path]:
-                            db.execute(
-                                """INSERT INTO incoming SELECT path,version,?,project,
-                                       kind,tags,links,?,checkpoint FROM notes WHERE path=?""",
-                                (modified, manifest[path], path),
-                            )
-                        continue
                     removed.add(path)
-                project, kind, tags, links, chunks, checkpoint = parse(path, content)
+                if selected:
+                    project, tags, links, checkpoint = path.split("/")[1].casefold(), [], [], ""
+                    chunks = [(number, number, "", text) for number, text in units]
+                else:
+                    project, kind, tags, links, chunks, checkpoint = parse(path, content)
                 db.execute(
                     "INSERT INTO incoming VALUES(?,?,?,?,?,?,?,?,?)",
                     (
@@ -89,9 +104,10 @@ def refresh(vault, db, state, force, context_project):
                         checkpoint,
                     ),
                 )
+                title = "" if selected else Path(path).stem
                 db.executemany(
                     "INSERT INTO sections VALUES(?,?,?,?,?,?)",
-                    ((path, a, b, Path(path).stem, h, body) for a, b, h, body in chunks),
+                    ((path, a, b, title, h, body) for a, b, h, body in chunks),
                 )
                 updated += 1
             db.executemany("INSERT INTO discard VALUES(?)", ((p,) for p in removed))
@@ -132,6 +148,45 @@ def refresh(vault, db, state, force, context_project):
         last_full_scan=checked,
         reconcile_seconds=RECONCILE_SECONDS,
     )
+
+
+def _location(vault, path, kind, number, version, project, offset):
+    return dict(
+        vault.identity(path),
+        note_type=kind,
+        version=version,
+        project=project,
+        char_offset=offset,
+        **{"page" if kind == "pdf" else "paragraph": number},
+    )
+
+
+def document_units(vault, path=None, number=None, offset=0):
+    """Use the same verified extraction for listing, citation and source read."""
+
+    def retrieve(db, state):
+        refresh(vault, db, state, False, "")
+        if path is None:
+            return {
+                "paths": {
+                    p for (p,) in db.execute("SELECT path FROM notes") if p in vault.documents
+                }
+            }
+        row = db.execute(
+            """SELECT body, kind, version, project FROM chunks JOIN notes n ON n.path=chunks.path
+               WHERE n.path=? AND first=?""",
+            (path, number),
+        ).fetchone()
+        if not row or not 0 <= offset < len(row[0]):
+            raise ValueError("Document location unavailable")
+        text, kind, version, project = row
+        return dict(
+            _location(vault, path, kind, number, version, project, offset),
+            text=text[offset:],
+            truncated=False,
+        )
+
+    return cache.access(vault, retrieve, check=False, rebuild=False)
 
 
 def run(
@@ -188,6 +243,9 @@ def run(
             filters.append("instr(n.path,?)=1")
             args.append(folder)
         excerpt = "snippet(chunks,5,'','',' ... ',40)" if terms else "body"
+        if terms and vault.documents:
+            # Mark matches on the complete unit, then return a verbatim substring.
+            excerpt = f"CASE WHEN lower(substr(n.path,-3))='.md' THEN {excerpt} ELSE highlight(chunks,5,char(31),'') END"
         order = "bm25(chunks,0,0,0,2,3,1)," if terms else ""
         conflict = False
         if context:
@@ -214,6 +272,18 @@ def run(
 
         def cite(row):
             p, a, b, h, s, v, m, proj, k, t, links_json, checkpoint = row
+            if p in vault.documents:
+                position = s.find("\x1f")
+                text = s.replace("\x1f", "")
+                if identifier:
+                    position = exact.search(text).start()
+                start = max(0, position - 100)
+                return dict(
+                    _location(vault, p, k, a, v, proj, start),
+                    excerpt=text[start : start + 1200],
+                    modified_ns=str(m),
+                    checkpoint_utc=None,
+                )
             return citation(
                 vault.identity(p),
                 a,
@@ -242,7 +312,8 @@ def run(
                 break
         method = "keyword-fts5"
         if (
-            vault.hybrid is not None
+            not vault.documents
+            and vault.hybrid is not None
             and project
             and not (context or folder or tag or note_type or offset)
             and limit == 5
