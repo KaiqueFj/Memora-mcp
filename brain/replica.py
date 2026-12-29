@@ -1,19 +1,21 @@
 """Transactional PostgreSQL replica. Each operation locks its authorized vault."""
+from collections import Counter
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 import os
 import re
 import sys
+from threading import Lock
 import time
 
 import psycopg
 from psycopg.rows import dict_row
 
-from .markdown import parse
-from .publisher import Batch, MAX_BATCH, MAX_NOTES, UUID_PATTERN
+from .publisher import Batch, MAX_NOTES, MAX_SNAPSHOTS, MAX_SOURCE, UUID_PATTERN, indexed_source
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+MAX_IDENTITIES = 4096
 
 
 class Denied(Exception):
@@ -22,6 +24,30 @@ class Denied(Exception):
 
 class Conflict(Exception):
     pass
+
+
+class Limited(Exception):
+    pass
+
+
+_lock = Lock()
+_usage = Counter()
+_reset = 0
+
+
+def charge(workspace, scope):
+    # Single-process only. Never key on an unverified token or request path.
+    global _reset
+    management = scope == "publisher:manage"
+    with _lock:
+        now = time.monotonic()
+        if now >= _reset:
+            _usage.clear()
+            _reset = now + 60
+        key = (workspace, management)
+        if _usage[key] >= (10 if management else 60):
+            raise Limited
+        _usage[key] += 1
 
 
 @contextmanager
@@ -47,7 +73,7 @@ def migrate(down=False):
 
 
 @contextmanager
-def authorized(vault_id, *, access=None, scope="notes:read", device=None, write=False):
+def authorized(vault_id, *, access=None, scope="notes:read", device=None, write=False, verifying=False):
     if not re.fullmatch(UUID_PATTERN, vault_id):
         raise Denied
     with connect() as db:
@@ -73,15 +99,20 @@ def authorized(vault_id, *, access=None, scope="notes:read", device=None, write=
                          params).fetchone()
         if not row or (access and access.expires_at <= time.time()):
             raise Denied
+        if device is not None or verifying:
+            charge(row["workspace_id"], scope)
         yield db, row
 
 
 def manifest(db, vault):
-    rows = db.execute("""SELECT path, d.doc_id::text, revision, version,
+    rows = db.execute("""SELECT path, d.doc_id::text, revision, version, octet_length(body) AS bytes,
                        chunk_count=(SELECT count(*) FROM sections s
                        WHERE (s.vault_id,s.doc_id)=(d.vault_id,d.doc_id)) AS indexed
                        FROM documents d WHERE vault_id=%s AND path IS NOT NULL""", (vault,))
-    return {row.pop("path"): row for row in rows}
+    documents = {row.pop("path"): row for row in rows}
+    sizes = {row["doc_id"]: row.pop("bytes") for row in documents.values()}
+    used = db.execute("SELECT count(*) AS n FROM documents WHERE vault_id=%s", (vault,)).fetchone()["n"]
+    return dict(documents=documents, sizes=sizes, remaining_ids=MAX_IDENTITIES-used)
 
 
 def replace(db, vault, change):
@@ -100,13 +131,10 @@ def replace(db, vault, change):
         db.execute("INSERT INTO documents(vault_id,doc_id,revision) VALUES (%s,%s,%s)",
                    (*key, change.revision))
         return
-    body = change.body.removeprefix("\ufeff")
-    if body.count("[[") > 512:
-        raise Conflict
-    project, kind, tags, links, chunks, checkpoint = parse(change.path, body)
-    if (len(chunks) > 256 or len(tags) + len(links) > 256
-            or any(len(c[2]) > 512 for c in chunks)):
-        raise Conflict
+    try:
+        body, project, kind, tags, links, chunks, checkpoint = indexed_source(change)
+    except ValueError:
+        raise Conflict from None
     db.execute("""INSERT INTO documents(vault_id,doc_id,revision,path,version,modified,body,
                   project,kind,tags,links,checkpoint,chunk_count)
                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -122,26 +150,28 @@ def replace(db, vault, change):
 def apply_batch(vault, device, raw):
     with authorized(vault, device=device, scope="publish", write=True) as (db, row):
         batch = Batch.model_validate_json(raw)
-        digest = sha256(batch.model_dump_json().encode()).digest()
+        digest = sha256(batch.encode()).digest()
         receipt = db.execute("""SELECT sequence,digest FROM receipts
                               WHERE vault_id=%s AND batch_id=%s""", (vault, batch.batch_id)).fetchone()
         if receipt:
             if receipt["digest"] != digest or receipt["sequence"] != batch.sequence:
                 raise Conflict
         else:
-            if batch.sequence != row["snapshot"] + 1 or batch.sequence > 100000:
+            if batch.sequence != row["snapshot"] + 1 or batch.sequence + int(batch.more) > MAX_SNAPSHOTS:
                 raise Conflict
             for change in batch.changes:
                 replace(db, vault, change)
             usage = db.execute("""SELECT count(path) AS active, count(*) AS total,
                                 sum(octet_length(body)) AS bytes FROM documents WHERE vault_id=%s""",
                                (vault,)).fetchone()
-            if usage["active"] > MAX_NOTES or usage["total"] > 4096 or (usage["bytes"] or 0) > MAX_BATCH:
+            if (usage["active"] > MAX_NOTES or usage["total"] > MAX_IDENTITIES
+                    or (usage["bytes"] or 0) > MAX_SOURCE):
                 raise Conflict
             db.execute("INSERT INTO receipts VALUES (%s,%s,%s,%s)",
                        (vault, batch.sequence, batch.batch_id, digest))
-            db.execute("UPDATE vaults SET snapshot=%s,synced=clock_timestamp() WHERE vault_id=%s",
-                       (batch.sequence, vault))
+            db.execute("""UPDATE vaults SET snapshot=%s,
+                       synced=CASE WHEN %s THEN NULL ELSE clock_timestamp() END WHERE vault_id=%s""",
+                       (batch.sequence, batch.more, vault))
     return dict(sequence=batch.sequence, batch_id=batch.batch_id)
 
 

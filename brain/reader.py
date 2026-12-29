@@ -13,6 +13,8 @@ def scoped(operation):
         try:
             access = get_access_token()
             with authorized(access.claims["vault_id"], access=access) as (db, row):
+                if row["last_batch"] and row["synced"] is None:
+                    raise ValueError("Incomplete sync")
                 identity = {key: str(row[key]) for key in ("workspace_id", "vault_id")}
                 result = operation(self, db, identity, *args, **kwargs)
                 synced = row["synced"]
