@@ -14,3 +14,21 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
       - run: python tests/smoke_mcp.py
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements-remote.txt
+      - name: Test isolated replica and HTTP MCP
+        run: |
+          export MEMORA_TEST_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          echo "::add-mask::$MEMORA_TEST_PASSWORD"
+          export MEMORA_TEST_DSN="postgresql://postgres:$MEMORA_TEST_PASSWORD@127.0.0.1:55467/memora_test"
+          trap 'docker compose -p memora-ci down -v' EXIT
+          docker compose -p memora-ci up -d --wait --wait-timeout 60
+          python -m unittest discover -s tests -p remote_http.py -v
