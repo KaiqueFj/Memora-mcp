@@ -174,6 +174,39 @@ The last command removes that project's disposable volume. The application image
 Use the host process for this demo. No container listener is published. Keep credentials in
 environment variables or a secret store. Only use plain HTTP on 127.0.0.1 with synthetic data.
 
+### Exercise OAuth and HTTPS locally
+
+From the checkout with the remote requirements installed, use a local Docker engine with Linux
+containers and a fresh shell. Leave room for Keycloak (2 CPUs, 1 GiB limit), PostgreSQL
+(1 CPU, 256 MiB limit) and the Python processes. The first run downloads the pinned images.
+
+```powershell
+$env:DOCKER_CONTEXT = "desktop-linux"  # Docker Desktop on Windows
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p local_oauth.py -v
+```
+
+The test adds `compose.oauth.yaml` to the database setup, picks loopback ports and starts
+`brain.remote` and one-shot `brain.publisher` processes on the host. It generates two fictional
+accounts, a realm, passwords, separate TLS keys and a temporary CA outside the checkout.
+Only the realm folder is mounted into Keycloak, read-only. No host trust changes are needed.
+The local database connection uses plaintext loopback. Keep the development realm isolated.
+
+The test client checks protected-resource and OIDC discovery, submits the Keycloak login form
+and inspects the redirect without opening a callback listener. Pre-registered public clients use
+S256 PKCE and send the exact MCP resource during authorization and code exchange. The Python MCP
+SDK uses the resulting bearer over Streamable HTTP. Keycloak 26.8.4 has
+[experimental resource indicators](https://www.keycloak.org/securing-apps/mcp-authz-server).
+Recheck the [MCP authorization requirements](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+and run the negative tests before changing the image. Refresh-token revocation and local access-token
+denial by issuer and jti are separate checks. Restarting the in-memory realm exercises key refresh.
+
+The harness removes its project, volume and temporary directory on exit, including assertion
+failures. After a hard interruption, identify the exact printed `memora-oauth-…` project with
+`docker compose ls -a`, inspect its containers and mounts, then remove only those containers,
+their project network, replica volume and test directory. Never prune unrelated resources.
+This test covers a stopped publisher with simulated snapshot age. Hosted login, other clients
+and retrieval from another machine with the laptop off require a separate trial.
+
 ### Operator contract
 
 - Set MEMORA_DSN for a dedicated, empty PostgreSQL database. Run `python -m brain.replica migrate`
@@ -192,7 +225,10 @@ environment variables or a secret store. Only use plain HTTP on 127.0.0.1 with s
   Provider-side revocation alone needs a revocation feed or expiration.
 - Configure MEMORA_BASE as the exact origin including port, e.g. http://127.0.0.1:8000,
   MEMORA_ISSUER as the exact issuer, and MEMORA_JWKS as its trusted key-set URL. Run
-  `python -m brain.remote`. The SDK serves stateless Streamable HTTP at /mcp and publishes
+  `python -m brain.remote`. For an HTTPS origin set MEMORA_TLS_CERT and MEMORA_TLS_KEY to
+  PEM file paths. MEMORA_CA_FILE optionally selects a private CA bundle for the service's JWKS
+  requests and the publisher's HTTPS client. The listener stays on IPv4 loopback.
+  The SDK serves stateless Streamable HTTP at /mcp and publishes
   /.well-known/oauth-protected-resource/mcp. Use an external provider issuing RS256 at+jwt
   access tokens with kid, iss, sub, iat, exp (one hour maximum lifetime), client_id, jti,
   a single aud equal to MEMORA_BASE plus /mcp, a signed vault_id UUID and space-delimited scope.

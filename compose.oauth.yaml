@@ -1,0 +1,29 @@
+services:
+  db:
+    cpus: 1
+    mem_limit: 256m
+  keycloak:
+    profiles: [oauth]
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
+    cpus: 2
+    mem_limit: 1024m
+    environment:
+      JAVA_OPTS_KC_HEAP: "-Xms96m -Xmx448m"
+      JAVA_OPTS_APPEND: "-XX:TieredStopAtLevel=1"
+    command:
+      - start-dev
+      - --db=dev-mem
+      - --import-realm
+      - --features=resource-indicators
+      - --hostname=https://127.0.0.1:${MEMORA_IDP_PORT:?}
+      - --http-enabled=false
+      - --https-certificate-file=/opt/keycloak/data/import/server.pem
+      - --https-certificate-key-file=/opt/keycloak/data/import/server.key
+      - --log-level=error
+    ports:
+      - "127.0.0.1:${MEMORA_IDP_PORT:?}:8443"
+    volumes:
+      - type: bind
+        source: ${MEMORA_REALM_DIR:?}
+        target: /opt/keycloak/data/import
+        read_only: true
