@@ -1,5 +1,6 @@
-"""Frozen v1. Two independent projects, two judged sections per field note."""
+"""Frozen v1 plus an optional v2 hybrid comparison. Independent projects, two judged sections per field note."""
 
+import argparse
 import hashlib
 import json
 import math
@@ -32,6 +33,16 @@ Descanso|O dormitório coletivo exige silêncio após dez horas.|Roupa de cama|C
 Wildlife|Keep food in sealed bins to deter bears.|Waste|Carry all rubbish back to town.
 Navegação|Mapas impressos ficam na portaria.|Conexão|Internet sem fio funciona somente no saguão.
 Laundry|Dry wet boots beside the stove.|Power|Charge phones at the solar station.""",
+    "Marina": """Embarque|A balsa MAR-317 atende a ilha.|Carga|O barco MAR-371 leva encomendas.
+Fuel|Call PIER-82 for diesel deliveries.|Repair|Call PIER-28 for engine repairs.
+Passeios|O passeio de caiaque inclui colete.|Pesca|A pesca esportiva requer licença.
+Sailing|The sailing course includes knot practice.|Diving|The diving lesson begins in shallow water.
+Segurança|A inspeção diária verifica as boias.|Manutenção|A manutenção preventiva ocorre aos sábados.
+Emergency|Throw a flotation ring to anyone who falls overboard.|Clinic|A nurse treats minor injuries beside the lighthouse.
+Tempo|Raios suspendem todas as partidas.|Bilhetes|O passageiro pode remarcar a viagem pelo aplicativo.
+Docking|Tie boats to the floating pier at low tide.|Supplies|Refill drinking bottles near the ticket booth.
+Bagagem|Malas pesadas viajam no porão.|Animais|Cães devem usar coleira durante o trajeto.
+Payment|We accept credit cards at the counter.|Parking|Leave bicycles beside the main gate.""",
 }
 
 # Language, intent, file number + section, query. C rows use project context.
@@ -88,12 +99,46 @@ pt absent - teleférico
 en absent - camping insurance
 pt scope - LACRE77
 en scope - BAY-73""",
+    "Marina": """pt id 01a MAR-317
+pt id 01b MAR-371
+en id 02a PIER-82
+en id 02b PIER-28
+pt phrase 03a passeio de caiaque
+pt phrase 03b pesca esportiva
+en phrase 04a knot practice
+en phrase 04b shallow water
+pt accent 05a inspecao diaria
+pt accent 05b manutenção preventiva
+en paraphrase 06a how to rescue somebody in the sea
+en paraphrase 06b where can I get first aid
+pt paraphrase 07a tempestade elétrica cancela saídas
+pt paraphrase 07b trocar data da passagem online
+en paraphrase 08a where to moor when the water recedes
+en paraphrase 08b where can I get water to drink
+en cross 09a heavy luggage storage
+en cross 09b dogs on leashes
+pt cross 10a pagamento com cartão de crédito
+pt cross 10b onde estacionar bicicletas
+pt current C travessia
+na current C
+pt absent - aquário
+en absent - wheelchair rental
+pt absent - restaurante vegetariano
+en absent - ferry ticket refund
+pt absent - seguro de bagagem
+en absent - scuba certification fees
+pt absent - aluguel de toalhas
+en absent - overnight hotel rooms
+pt scope - LACRE77
+en scope - RES-19""",
 }
 
 
-def corpus(root):
+def corpus(root, *, extended=False):
     sources = {}
     for project, rows in NOTES.items():
+        if project == "Marina" and not extended:
+            continue
         folder = root / "Projects" / project
         folder.mkdir(parents=True)
         for n, row in enumerate(rows.splitlines(), 1):
@@ -208,9 +253,12 @@ def summarize(rows):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hybrid", type=Path, help="Directory with pinned offline E5 files")
+    directory = parser.parse_args().hybrid
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) / "vault"
-        sources = corpus(root)
+        sources = corpus(root, extended=bool(directory))
         vault = Vault(root)
         vault.index = root.parent / "eval.db"
         start = time.perf_counter()
@@ -220,7 +268,9 @@ def main():
             notes=status["notes"],
             chunks=status["chunks"],
         )
-        if (status["health"], status["notes"], status["chunks"]) != ("ok", 24, 48):
+        if (status["health"], status["notes"], status["chunks"]) != (
+            ("ok", 36, 72) if directory else ("ok", 24, 48)
+        ):
             raise ValueError("Unexpected corpus")
 
         def fetch(project, query, current):
@@ -231,9 +281,34 @@ def main():
                 raise ValueError("Index changed during evaluation")
             return page["results"]
 
-        for project in JUDGMENTS:
+        projects = tuple(JUDGMENTS) if directory else ("Farol", "Serra")
+        for project in projects:
             rows = evaluate(fetch, sources, project)
             report[project] = dict(summary=summarize(rows), rows=rows)
+        if directory:
+            from brain.hybrid import load
+
+            start = time.perf_counter()
+            vault.hybrid = load(directory)
+            report["load_ms"] = round((time.perf_counter() - start) * 1000, 3)
+            for project in projects:
+                start = time.perf_counter()
+                fetch(project, "warm up", False)
+                cold_ms = round((time.perf_counter() - start) * 1000, 3)
+                rows = evaluate(fetch, sources, project)
+                baseline = report[project]
+                for before, after in zip(baseline["rows"], rows, strict=True):
+                    if after["hits"][: len(before["hits"])] != before["hits"]:
+                        raise ValueError("Lexical ordering changed")
+                    if not before["target"] and not before["hits"] and after["hits"]:
+                        raise ValueError("New negative failure")
+                summary = summarize(rows)
+                report[project + "_hybrid"] = dict(cold_ms=cold_ms, summary=summary, rows=rows)
+                if (
+                    project == "Marina"
+                    and summary["semantic"]["hits"] < baseline["summary"]["semantic"]["hits"] + 2
+                ):
+                    raise ValueError("Insufficient held-out semantic gain")
         print(json.dumps(report, indent=2))
 
 

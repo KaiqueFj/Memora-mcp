@@ -24,6 +24,10 @@ if __name__ == "__main__":
     )
     command = parser.parse_args().command
     if command == "serve":
+        if directory := os.environ.get("MEMORA_E5_DIR"):
+            from brain.hybrid import load
+
+            vault.hybrid = load(directory)
         mcp.run(transport="stdio")
     else:
         print(json.dumps(vault.status(rebuild=command == "rebuild", refresh=command == "refresh")))

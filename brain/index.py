@@ -203,35 +203,54 @@ def run(
         results = []
         seen = set()
         remaining = offset
-        for p, a, b, h, s, v, m, proj, k, t, links_json, checkpoint in db.execute(sql, args):
+
+        def cite(row):
+            p, a, b, h, s, v, m, proj, k, t, links_json, checkpoint = row
+            return citation(
+                vault.identity(p),
+                a,
+                b,
+                h,
+                s,
+                v,
+                m,
+                proj,
+                k,
+                json.loads(t),
+                json.loads(links_json),
+                checkpoint,
+            )
+
+        for row in db.execute(sql, args):
+            p = row[0]
             if context and p in seen:
                 continue
             seen.add(p)
             if remaining:
                 remaining -= 1
                 continue
-            results.append(
-                citation(
-                    vault.identity(p),
-                    a,
-                    b,
-                    h,
-                    s,
-                    v,
-                    m,
-                    proj,
-                    k,
-                    json.loads(t),
-                    json.loads(links_json),
-                    checkpoint,
-                )
-            )
+            results.append(cite(row))
             if len(results) > limit:
                 break
+        method = "keyword-fts5"
+        if (
+            vault.hybrid is not None
+            and project
+            and not (context or folder or tag or note_type or offset)
+            and limit == 5
+            and len(results) < limit
+            and len(query) <= 300
+            and len(query.split()) >= 2
+            and not any(c.isdigit() for c in query)
+        ):
+            extra = vault.hybrid.best(vault, db, project.casefold(), query, results)
+            if extra is not None:
+                results.append(cite(extra))
+                method = "hybrid-e5"
         return dict(
             stats,
             query=query[:300],
-            method="keyword-fts5",
+            method=method,
             source="index",
             checkpoint_conflict=conflict if context else None,
             results=results[:limit],

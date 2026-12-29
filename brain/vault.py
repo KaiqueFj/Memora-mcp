@@ -61,6 +61,7 @@ class Vault:
         self.root = root.resolve(strict=True)
         self.vault_id = hashlib.sha256(str(self.root).encode()).hexdigest()
         self.index = index.location(self.vault_id)
+        self.hybrid = None
         if not self.root.is_dir():
             raise ValueError("Vault root must be a directory")
 
