@@ -80,8 +80,26 @@ In separate tests, all four CLIs discovered and called the real stdio tools agai
 We waited for discovery, listed the AtendeFlow folder, fetched project context, searched for
 `stale confirmation` and read `01-Projects/AtendeFlow/Decisions.md` lines 8–11. Context, search
 and read returned `AMBER-ORCHID-731`. Each client received a tool error for `../requirements.txt`.
-These checks cover local tool execution. Live model selection of tools, answer quality, desktop
-and cloud integrations and remote OAuth require separate validation.
+These checks cover local tool execution. The following trials exercise different parts of the flow.
+
+### Test recovery in a fresh session
+
+1. Outside the checkout, prepare a fictional current checkpoint using the template below. Put a
+   decision, a next step and a new random reference under its heading. Record the expected values,
+   relative path, first and last fact lines and SHA-256 of the file bytes outside the vault.
+2. Start an empty session with only the local Memora server pointed at that vault. Disable saved
+   memories, shell access and web search. Confirm the account's billing before a live trial.
+3. Give the project name and ask for those seven fields via `get_project_context` and `read_note`.
+   Keep the answers and file path out of the prompt. Compare both tool results and the final
+   answer with the independent record. Repeat with another provider to test continuity.
+
+One Codex CLI 0.180.0 session recovered all seven fields using both tools. A separate Claude
+Desktop Free session recovered all seven fields from a new fictional checkpoint using the same
+local server. Its log recorded discovery and two successful tool calls; both answers were
+checked against independently generated references, source lines and file hashes. These were
+prompted retrieval tests, not an identical-checkpoint handoff or a test of general reasoning.
+Live answers from Gemini and Grok remain unverified. A separate MCP client checked that a
+replacement changed the version and a withdrawal removed access.
 
 ## Code style
 
@@ -159,6 +177,7 @@ Next — <specific action>
 Sources — <vault-relative paths and lines>
 ```
 
+With no query, project context prefers a headed checkpoint section over a longer YAML header.
 Project context prioritizes an eligible checkpoint, excludes historical or invalid checkpoint
 metadata and withholds competing current checkpoints (checkpoint_conflict). Keyword search can
 still find history. Read the checkpoint and the cited decision before drawing conclusions.
@@ -278,6 +297,18 @@ SDK uses the resulting bearer over Streamable HTTP. Keycloak 26.8.4 has
 Recheck the [MCP authorization requirements](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
 and run the negative tests before changing the image. Refresh-token revocation and local access-token
 denial by issuer and jti are separate checks. Restarting the in-memory realm exercises key refresh.
+
+A separate loopback trial used the stock `mcp-remote@0.20.0` bridge on Node 24.13.1. To repeat
+it, register only `http://127.0.0.1:<port>/oauth/callback` for the fixture's public reader,
+give the bridge a disposable `MCP_REMOTE_CONFIG_DIR` and set `NODE_EXTRA_CA_CERTS` to the
+fixture CA for that process. Use the exact HTTPS MCP URL for both the server and `--resource`,
+the fixed callback port, `--host 127.0.0.1 --bind-host 127.0.0.1 --transport http-only`,
+`--static-oauth-client-info '{"client_id":"reader","token_endpoint_auth_method":"none"}'`
+and `--static-oauth-client-metadata '{"scope":"notes:read","token_endpoint_auth_method":"none"}'`.
+Initialize over stdio. A headless form browser (Mechanize 0.4.10) used the temporary CA and
+the synthetic login, then followed the verified redirect to the bridge. The bridge handled
+discovery, S256 PKCE, the callback and exchange. Verify the signed claims, cited checkpoint,
+update and withdrawal. This covers the bridge only. Native login in each AI client is unverified.
 
 The harness removes its project, volume and temporary directory on exit, including assertion
 failures. After a hard interruption, identify the exact printed `memora-oauth-…` project with

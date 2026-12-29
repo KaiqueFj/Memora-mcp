@@ -29,7 +29,8 @@ def refresh(vault, db, state, force, context_project):
         verify = {
             row[0]
             for row in db.execute(
-                "SELECT path FROM notes WHERE project=? AND checkpoint!=''", (context_project,)
+                "SELECT path FROM notes WHERE project=? AND checkpoint!=''",
+                (context_project,),
             )
         }
     dirty = [
@@ -191,6 +192,9 @@ def run(
             filters.append("(kind!='checkpoint' OR (checkpoint!='' AND ?))")
             args.append(count == 1)
             order = "CASE WHEN kind='checkpoint' THEN 0 ELSE 1 END," + order
+            if not terms:
+                # The front matter can be longer than a short headed decision.
+                order += "CASE WHEN kind='checkpoint' AND heading!='' THEN 0 ELSE 1 END,"
             order += """CASE WHEN kind IN ('adr','decision') OR heading LIKE 'ADR%'
                         OR n.path LIKE '%/Decisions.md' THEN 0 ELSE 1 END, length(body) DESC,"""
         sql = f"""SELECT n.path, first, last, heading, {excerpt}, version, modified,

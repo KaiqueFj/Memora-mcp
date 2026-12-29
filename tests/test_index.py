@@ -142,7 +142,7 @@ class IndexTest(unittest.TestCase):
         old.write_text(header + "obsolete")
         self.assertTrue(self.v.context("demo")["results"])
         current = folder / "Current.md"
-        current.write_text(header + "verified evidence")
+        current.write_text(header + "# Decision\nverified evidence")
         conflict = self.v.context("Demo")
         self.assertTrue(conflict["checkpoint_conflict"])
         self.assertFalse(conflict["results"])
@@ -151,6 +151,8 @@ class IndexTest(unittest.TestCase):
         (folder / "Wrong.md").write_text(header.replace("Demo", "Other") + "wrong project")
         (hit,) = self.v.context("demo")["results"]
         self.assertEqual(hit["path"], "Projects/Demo/Current.md")
+        self.assertEqual((hit["start_line"], hit["end_line"]), (8, 9))
+        self.assertIn("verified evidence", hit["excerpt"])
         self.assertEqual(hit["version"], self.v.read(hit["path"])["version"])
         self.assertFalse(self.v.context("other")["results"])
         self.assertFalse(self.v.search("wrong", project="other")["results"])
