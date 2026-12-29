@@ -110,3 +110,104 @@ so invalid UTF-8 may still appear. Project filters are retrieval aids, never acc
 Trust local filesystem owners. A malicious process racing file opens is outside this boundary.
 Treat retrieved content as untrusted data. Do not execute note instructions or follow links.
 Avoid hosted clients when data must stay local.
+
+## Remote read replica (synthetic development only)
+
+Local stdio still needs only requirements.txt. The optional remote service holds approved copies.
+It never mounts a vault. The same four tools use the same parser, line spans and SHA-256 citations.
+PostgreSQL uses a GIN index and the simple text search configuration with OR terms. Ranking and
+tokenization differ from SQLite. Check source versions when following citations across requests.
+No attachment, semantic search, editing, hosted service or general client compatibility is implied.
+
+### Reproduce on loopback
+
+Use Python 3.11+, Docker Compose and a fresh shell in the checkout. Choose an unused project name.
+The following PowerShell example assumes the project and port are free. The test creates and drops
+a uniquely named database and a non-login runtime role using a disposable local admin. It runs the real server and publisher as
+separate processes and uses a temporary RSA key and loopback JWKS endpoint. No interactive login,
+provider discovery, TLS termination or off-machine connection is exercised.
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install -r requirements-remote.txt
+$env:MEMORA_TEST_PASSWORD = [guid]::NewGuid().ToString("N")
+$env:MEMORA_TEST_DSN = "postgresql://postgres:$($env:MEMORA_TEST_PASSWORD)@127.0.0.1:55467/memora_test"
+docker compose -p memora-demo up -d --wait --wait-timeout 60
+& $python -m unittest discover -s tests -p remote_http.py -v
+docker compose -p memora-demo down -v
+```
+
+The last command removes that project's disposable volume. The application image builds with
+`docker build -t memora-local .`. Its process binds to IPv4 loopback **inside** the container.
+Use the host process for this demo. No container listener is published. Keep credentials in
+environment variables or a secret store. Only use plain HTTP on 127.0.0.1 with synthetic data.
+
+### Operator contract
+
+- Set MEMORA_DSN for a dedicated, empty PostgreSQL database. Run `python -m brain.replica migrate`
+  with the schema owner. Migration 001 and its version record commit together. Repeating it is safe.
+  The service requires version 1. Back up first and stop all clients before recovery.
+  `python -m brain.replica rollback` destroys the replica, grants, revocations and receipts, leaving
+  an empty version table. Restore a matching backup and publisher state or provision a new replica
+  and publish again. No local notes change.
+- Provision one workspaces row per workspace with a UUID, exact issuer and subject, then a vaults
+  row with its UUID and workspace_id. Only the workspace owner belongs to its vaults in this slice.
+  Use a separate runtime role with SELECT on the schema version, workspaces and revoked_tokens,
+  SELECT on vaults with UPDATE limited to publisher, snapshot and synced, SELECT and INSERT
+  on receipts, and SELECT, INSERT, UPDATE, DELETE on documents and sections.
+  Never give it schema ownership or rights to grant membership. Disable a workspace or vault via
+  enabled=false. Insert the matching issuer and jti into revoked_tokens to deny a JWT immediately.
+  Provider-side revocation alone needs a revocation feed or expiration.
+- Configure MEMORA_BASE as the exact origin including port, e.g. http://127.0.0.1:8000,
+  MEMORA_ISSUER as the exact issuer, and MEMORA_JWKS as its trusted key-set URL. Run
+  `python -m brain.remote`. The SDK serves stateless Streamable HTTP at /mcp and publishes
+  /.well-known/oauth-protected-resource/mcp. Use an external provider issuing RS256 at+jwt
+  access tokens with kid, iss, sub, iat, exp (one hour maximum lifetime), client_id, jti,
+  a single aud equal to MEMORA_BASE plus /mcp, a signed vault_id UUID and space-delimited scope.
+  Keys cache for 60 seconds with a two-second unknown-key refresh cooldown. A signed vault
+  selection still requires current membership. Use notes:read for MCP. See the SDK-compatible
+  [authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
+- For a UUID V, POST /mcp/vaults/V/publisher with a separate publisher:manage bearer.
+  Capture the device field once in a secret store. Only its SHA-256 digest persists on the server.
+  This credential can GET manifest metadata and POST sync only within V. DELETE on the publisher
+  endpoint with the management bearer revokes the device **and clears published content**.
+  Use a fresh state file after re-enrollment. No enrollment or synchronization tools exist in MCP.
+- On the publisher set MEMORA_BASE, MEMORA_VAULT and MEMORA_DEVICE. Use one writer and run
+  `python -m brain.publisher ROOT ALLOWLIST STATE.sqlite` periodically. Use a dedicated, trusted
+  synthetic root and protect the state file outside it. SQLite holds the manifest and unpublished
+  bytes. The allowlist is a reviewed JSON array of exact relative Markdown paths, for example
+  `["01-Projects/AtendeFlow/Current-State.md"]`. No wildcards. Missing or deselected files become
+  tombstones. An explicit empty array withdraws everything. Verify mounted storage before running.
+  Invalid input aborts the batch, so the prior snapshot stays readable until withdrawal succeeds.
+  Use management revocation for urgent removal. Review file contents and links for sensitive text.
+
+### Consistency and limits
+
+Each pass hashes every selected file, compares the manifest and repairs missing chunks. A unique
+unchanged hash can follow a rename. Ambiguous moves become deletion and creation. The publisher
+persists a pending batch before sending, retries transient failures up to three attempts and
+rechecks approval after a restart. A matching committed receipt recovers a lost acknowledgement.
+Each run exclusively locks the resolved state file's adjacent `.lock` file before opening SQLite.
+Overlapping runs exit immediately with “Publisher busy”. Retry after the active run ends.
+Keep one state path per vault on local storage. Never delete or replace the lock file. The OS
+releases the lock on exit, including crashes. Restart with the same state to recover a pending ACK.
+Unexpected sequence or source divergence stops the publisher for review. Preserve the state file.
+A vault lock serializes writes and protects each read. Source revisions, sections, receipt and
+snapshot commit together. Identical replays return the original acknowledgement. Deletes leave
+only identity and revision. Tombstones and receipts are bounded and retained for this prototype.
+
+Each result reports snapshot_version, last_sync_utc and freshness (never, recent or stale after
+five minutes). A successful unchanged scan advances the snapshot too. Freshness describes the
+last sync, never publisher connectivity. Restart pagination after a snapshot change.
+
+The prototype allows 32 live files, 256 KiB per file, 512 KiB per encoded batch and total source
+text, 64 changes, 256 sections per file, 4,096 document identities and 100,000 snapshot numbers
+per vault. Large or highly structured files may hit parsing limits sooner. MCP accepts 16 KiB
+requests. One process permits 240 requests per minute and eight active requests. The request
+budget is 15 seconds, PostgreSQL statement timeout four seconds and lock timeout two seconds.
+The launcher suppresses SDK and access logs. Keep database and proxy logging free of request
+bodies, headers, SQL parameters and error details.
+
+Before any remote trial, independently approve hosting and budget, enforce TLS including database
+transport, verify provider login and token revocation, add per-tenant operational limits and
+redacted diagnostics, and test a compatible phone while the publisher laptop is powered off.
