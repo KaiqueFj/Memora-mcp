@@ -5,3 +5,29 @@ __pycache__/
 .env
 *.sqlite*
 .obsidian/
+
+# Local agent instructions (never publish)
+AGENTS.md
+
+# Local configuration, credentials, and derived development files
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.log
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# User-owned vault data; the synthetic demo-vault stays tracked
+vaults/
+local-vault/
