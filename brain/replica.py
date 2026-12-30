@@ -15,7 +15,9 @@ from psycopg.rows import dict_row
 
 from .publisher import MAX_NOTES, MAX_SNAPSHOTS, MAX_SOURCE, UUID_PATTERN, Batch, indexed_source
 
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+MIGRATIONS = Path(__file__).resolve().parent / "migrations"
+if not MIGRATIONS.is_dir():  # Source checkout and Compose image
+    MIGRATIONS = MIGRATIONS.parent.parent / "migrations"
 MAX_IDENTITIES = 4096
 
 

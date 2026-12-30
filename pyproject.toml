@@ -1,3 +1,39 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memora-mcp"
+version = "0.1.0rc1"
+description = "Local, source-cited project memory for read-only MCP clients"
+requires-python = ">=3.11"
+dependencies = ["PyYAML==6.0.3", "mcp==1.30.0"]
+
+[project.optional-dependencies]
+documents = ["pypdf==7.4.2"]
+remote = [
+    "fastapi==0.170.1", "psycopg[binary]==3.3.11", "PyJWT[crypto]==2.15.1",
+    "httpx==0.29.0", "uvicorn==0.58.0",
+]
+
+[project.scripts]
+memora-mcp = "brain.tools:main"
+memora-handoff = "brain.handoff:main"
+memora-proposals = "brain.proposals:main"
+memora-owner = "brain.owner:main"
+
+[tool.setuptools]
+packages = ["brain", "brain.demo", "brain.migrations"]
+package-dir = {"brain.demo" = "demo-vault", "brain.migrations" = "migrations"}
+include-package-data = false
+
+[tool.setuptools.package-data]
+"brain.demo" = [
+    "01-Projects/AtendeFlow/Current-State.md", "01-Projects/AtendeFlow/Decisions.md",
+    "02-Engineering/Confiabilidade.md", "03-Learning/Retrieval.md",
+]
+"brain.migrations" = ["001_replica.down.sql", "001_replica.up.sql"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
