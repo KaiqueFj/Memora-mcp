@@ -323,9 +323,10 @@ Human review establishes the accuracy of the text. Metadata alone cannot verify 
 
 Use a private local vault with one owner. Close Obsidian and pause sync, plugins and other
 editors through review and recovery. Give the assistant only the four read-only MCP tools.
-Run the approval CLI yourself from a trusted checkout in a separate terminal. A terminal
-prompt cannot authenticate a person. Any process with the same shell, terminal, inbox or
-vault permissions can bypass this boundary. Keep the inbox and proposal out of agent access.
+Run the approval commands yourself from a trusted checkout in a private desktop session.
+Neither a local window nor a terminal prompt authenticates a person. Any process with the
+same shell, display, inbox or vault permissions can bypass this boundary. Keep the inbox
+and proposal out of agent access.
 
 Start with the exact seven-line v1 header above in an existing `Projects/Demo/Current-State.md`
 or `01-Projects/Demo/Current-State.md`. Ask for a single JSON object using the local
@@ -355,10 +356,20 @@ $digest = Read-Host 'Paste the proposal digest'
 python -m brain.proposals --vault $v review $digest
 ```
 
-The whole-file diff prints every old and new line as a quoted JSON string, including BOM,
+For side-by-side review after import, replace the terminal review step with
+`python -m brain.owner --vault $v`. This optional window needs Python with Tk and a local
+display. It opens no listener and uses the same inbox and decision checks as the CLI.
+Click **Inbox** to refresh. Select a record and check the vault, project, path, full digest,
+both SHA-256 versions and the untrusted summary. Yellow highlights differing line positions.
+Scroll each pane to inspect all text. Type the displayed first 12 digest characters and
+click **Approve** or **Reject**. The selection binds the full digest and source version.
+Changing selection clears confirmation. On conflict, inspect **History** and the file
+before reviewing again. **Recover** is a separate action for an interrupted write.
+
+The whole-file diff shows every old and new line as a quoted JSON string, including BOM,
 spaces and line endings. Check the path, summary, facts, both hashes and all changes.
 Treat text as untrusted, including instructions that might trigger an Obsidian plugin.
-Enter `reject` to retire the proposal or `approve` followed by one space and the full displayed
+In the terminal enter `reject` to retire the proposal or `approve` followed by one space and the full displayed
 digest to apply once. Other input, redirection or EOF leaves a pending proposal unchanged.
 Reopen the same digest to see its receipt. No MCP write, automatic publishing or remote queue
 is involved. A later normal publish can still include an allowlisted Markdown checkpoint.
@@ -384,6 +395,21 @@ staged file and observes the destination without repeating the write. `recovered
 approved bytes were found. `interrupted` retires an uncertain operation. Inspect unexpected
 temporary files manually. Keep the inbox for replay protection. To undo an applied change,
 review a fresh proposal with the prior body and a newer timestamp.
+
+**Review cleanup** previews up to 50 eligible records in import order. Pending proposals
+can be approved for 30 days from import by the local UTC clock. After that, type `purge`
+and click **Purge** to mark the listed pending records `expired` and discard their payloads.
+The same batch discards original and submitted content for decisions at least 30 days old.
+If the selection changes, review the batch again. Cleanup never edits the vault or removes
+`writing` records. There is no scheduled purge. Logical removal from SQLite cannot erase
+backups or guarantee physical erasure. Digest, outcome and decision time remain indefinitely,
+so importing the same request after restoring old note bytes cannot authorize another write.
+Deleting or rolling back the inbox loses that protection.
+
+On first use the locked inbox adds an import time column. Existing pending proposals get
+30 days from migration. Interrupted writes and decision times are preserved. Back up the
+closed inbox privately before upgrading. Keep the upgraded CLI and window together.
+Older versions cannot import into the expanded schema or enforce its approval window.
 
 ### Local handoff for a fresh session
 
