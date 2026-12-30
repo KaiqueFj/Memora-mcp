@@ -22,7 +22,7 @@ def checkpoint(vault, project):
     return {key: note[key] for key in ("path", "version", "start_line", "end_line", "text")}
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
     parser.add_argument("--vault", required=True, type=Path)
@@ -32,3 +32,7 @@ if __name__ == "__main__":
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

@@ -4,7 +4,7 @@ Memora lets an AI assistant pick up a project from your Markdown notes. Search d
 
 ## Try it for free
 
-With Git and Python 3.11+ installed, run these commands in a terminal. Use `python3` if that's the name of your Python command.
+With Git and Python 3.11 or 3.12 (including venv and pip), run these commands in a terminal. Use `python3` if that's the name of your Python command.
 
 ```sh
 git clone https://github.com/KaiqueFj/Memora-mcp.git
@@ -12,7 +12,7 @@ cd Memora-mcp
 python demo.py
 ```
 
-The first run creates an isolated environment under `build/` and downloads PyYAML. After that you can run it offline. No AI account, Obsidian, Docker or personal vault required.
+The first run creates an isolated environment under `build/` and checks the PyYAML wheel against the bundled hashes. After that you can run it offline. No AI account, Obsidian, Docker or personal vault required.
 
 You’ll see an example from AtendeFlow, a fictional booking project.
 
@@ -30,7 +30,11 @@ Try `observability` to find what the team decided to log. Type `/checkpoint` to 
 
 ## Connect an MCP client
 
+[Build and install the local candidate](docs/technical-notes.md#install-the-local-candidate) for a standalone `memora-mcp` command. The guide covers Windows and Linux, offline installation and a four-tool smoke test on fictional notes. Nothing has been published to a registry.
+
 [Set up Codex, Claude Code, Gemini CLI or Grok Build](docs/technical-notes.md#local-mcp-clients) with the same local server and fictional notes. You can check the tools for free before starting a model session.
+
+**Let your AI help with setup.** Copy the [Memora setup prompt](docs/technical-notes.md#copy-and-paste-memora-instructions) into a compatible assistant or use it as persistent project instructions after connecting. It guides installation, connection verification, project retrieval and checkpoint proposals. A prompt alone cannot grant MCP access.
 
 You can also [search selected PDFs and Word documents offline](docs/technical-notes.md#local-pdf-and-docx) and check the cited page or paragraph.
 
