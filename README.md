@@ -46,6 +46,6 @@ python -m venv .venv
 
 For a [fresh chat handoff](docs/technical-notes.md#local-handoff-for-a-fresh-session), preview a checkpoint locally and use MCP for follow-up questions. See the [technical notes](docs/technical-notes.md) for indexing, read-only tools and the optional PostgreSQL replica.
 
-To review a suggested update to an existing checkpoint, use the optional [owner CLI](docs/technical-notes.md#review-a-local-checkpoint-proposal). The four MCP tools remain read-only.
+Compare a proposed checkpoint with the original in the [local review window or CLI](docs/technical-notes.md#review-a-local-checkpoint-proposal). Only the owner should run these commands. The four MCP tools remain read-only.
 
 ### That's all folks :D

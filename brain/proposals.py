@@ -1,4 +1,4 @@
-"""Owner terminal only. Import untrusted JSON separately from reviewing one checkpoint."""
+"""Local owner inbox. Import untrusted JSON separately from reviewing one checkpoint."""
 
 import argparse
 import codecs
@@ -11,7 +11,7 @@ import stat
 import sys
 import uuid
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .cache import exclusive
@@ -20,6 +20,8 @@ from .vault import HiddenPath, Vault
 
 MAX_JSON = 65536
 MAX_SOURCE = 49152
+RETENTION = timedelta(days=30)
+TERMINAL = ("applied", "rejected", "interrupted", "recovered", "expired")
 FIELDS = {"vault_id", "project", "path", "version", "summary", "timestamp", "body"}
 
 
@@ -201,10 +203,50 @@ def inbox(vault):
         require(info.st_nlink == 1 and stat.S_ISREG(info.st_mode), "Unsafe inbox")
     with exclusive(file), closing(sqlite3.connect(file)) as db:
         db.execute("PRAGMA synchronous=FULL")
-        db.execute("""CREATE TABLE IF NOT EXISTS proposals(
-            digest TEXT PRIMARY KEY, request BLOB, original BLOB, state TEXT,
-            staged TEXT, decided TEXT)""")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS proposals(
+                digest TEXT PRIMARY KEY, request BLOB, original BLOB, state TEXT,
+                staged TEXT, decided TEXT, created TEXT)""")
+            if "created" not in {row[1] for row in db.execute("PRAGMA table_info(proposals)")}:
+                # Legacy imports have no reliable age. Give pending work a full grace period.
+                db.execute("ALTER TABLE proposals ADD COLUMN created TEXT")
+                db.execute("UPDATE proposals SET created=? WHERE state='pending'", (now(),))
         yield db
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def cutoff():
+    return (datetime.fromisoformat(now()) - RETENTION).isoformat(timespec="microseconds")
+
+
+def cleanup_batch(db):
+    return db.execute(
+        """SELECT digest,state FROM proposals WHERE
+           (state='pending' AND created<=:cutoff) OR
+           (state IN ('applied','rejected','interrupted','recovered')
+            AND decided<=:cutoff AND (original IS NOT NULL OR request IS NOT NULL))
+           ORDER BY rowid LIMIT 50""",
+        {"cutoff": cutoff()},
+    ).fetchall()
+
+
+def cleanup(vault, reviewed):
+    # Retire pending requests and forget payloads, never their replay keys.
+    with inbox(vault) as db, db:
+        require(reviewed and cleanup_batch(db) == reviewed, "Cleanup selection changed")
+        for digest, state in reviewed:
+            result = db.execute(
+                """UPDATE proposals SET original=NULL,request=NULL,created=NULL,
+                   decided=CASE WHEN state='pending' THEN ? ELSE decided END,
+                   state=CASE WHEN state='pending' THEN 'expired' ELSE state END
+                   WHERE digest=? AND state=?""",
+                (now(), digest, state),
+            )
+            require(result.rowcount == 1, "Proposal state changed")
 
 
 def submit(vault, project, path, raw):
@@ -216,8 +258,9 @@ def submit(vault, project, path, raw):
         check(vault, data, original)
         with db:
             db.execute(
-                "INSERT OR IGNORE INTO proposals VALUES (?,?,?,'pending',NULL,NULL)",
-                (digest, raw, original),
+                """INSERT OR IGNORE INTO proposals(digest,request,original,state,created)
+                   VALUES (?,?,?,'pending',?)""",
+                (digest, raw, original, now()),
             )
         return receipt(db, digest)
 
@@ -225,6 +268,7 @@ def submit(vault, project, path, raw):
 def receipt(db, digest):
     row = db.execute("SELECT state,decided FROM proposals WHERE digest=?", (digest,)).fetchone()
     require(row, "Unknown proposal")
+    require(row[0] in ("pending", "writing", *TERMINAL), "Invalid proposal state")
     return {"digest": digest, "state": row[0], "decided": row[1]}
 
 
@@ -232,17 +276,20 @@ def transition(db, digest, old, state, staged=None):
     with db:
         result = db.execute(
             "UPDATE proposals SET state=?, staged=?, decided=? WHERE digest=? AND state=?",
-            (state, staged, datetime.now(timezone.utc).isoformat(), digest, old),
+            (state, staged, now(), digest, old),
         )
         require(result.rowcount == 1, "Proposal state changed")
 
 
 def load(db, vault, digest):
     row = db.execute(
-        "SELECT request,original,staged FROM proposals WHERE digest=?", (digest,)
+        """SELECT request,original,staged FROM proposals WHERE digest=?
+           AND length(request)<=? AND length(original)<=?""",
+        (digest, MAX_JSON, MAX_SOURCE),
     ).fetchone()
     require(row, "Unknown proposal")
     raw, original, staged = row
+    require(isinstance(raw, bytes) and isinstance(original, bytes))
     data = decode(raw)
     actual, replacement = build(vault, data, original)
     require(actual == digest, "Proposal integrity failure")
@@ -329,19 +376,58 @@ def apply(db, vault, digest, data, original, replacement):
     transition(db, digest, "writing", "applied")
 
 
-def review(vault, digest):
+def fresh(db, digest):
+    (created,) = db.execute("SELECT created FROM proposals WHERE digest=?", (digest,)).fetchone()
+    return bool(created and cutoff() < created <= now())
+
+
+def preview(vault, digest):
     require(re.fullmatch("[0-9a-f]{64}", digest), "Expected full digest")
     with inbox(vault) as db:
-        data, original, replacement, staged = load(db, vault, digest)
         current = receipt(db, digest)
-        if current["state"] == "writing":
-            recover(db, vault, digest, data, replacement, staged)
-            return receipt(db, digest)
-        if current["state"] != "pending":
+        if current["state"] in TERMINAL:
+            return current, None
+        data, original, replacement, _ = load(db, vault, digest)
+        _, _, latest = source(vault, data["path"])
+        warning = ""
+        if current["state"] == "pending":
+            if latest != original:
+                warning = "Conflict: the current file differs from this saved proposal."
+            elif not fresh(db, digest):
+                warning = "Outside the approval window. Check the clock or review cleanup."
+        return current, (data, original, replacement, warning)
+
+
+def decide(vault, digest, version, action, *, require_open=False):
+    # Never hold the lock during human review. Revalidate the saved payload
+    # and requested transition under the same lock for both local interfaces.
+    with inbox(vault) as db:
+        current = receipt(db, digest)
+        if current["state"] in TERMINAL:
+            require(not require_open, "Conflict: already decided")
             return current
-    _, _, latest = source(vault, data["path"])
-    if latest != original:
-        print("Conflict: the current file differs from this saved proposal.")
+        data, original, replacement, staged = load(db, vault, digest)
+        require(data["version"] == version, "Conflict: stale review")
+        if current["state"] == "writing":
+            require(action == "recover", "Review interrupted write separately")
+            recover(db, vault, digest, data, replacement, staged)
+        elif action == "reject":
+            transition(db, digest, "pending", "rejected")
+        else:
+            require(action == "approve" and fresh(db, digest), "Approval unavailable")
+            apply(db, vault, digest, data, original, replacement)
+        return receipt(db, digest)
+
+
+def review(vault, digest):
+    current, payload = preview(vault, digest)
+    if payload is None:
+        return current
+    data, original, replacement, warning = payload
+    if current["state"] == "writing":
+        return decide(vault, digest, data["version"], "recover")
+    if warning:
+        print(warning)
     display(vault, digest, data, original, replacement)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return current
@@ -351,16 +437,8 @@ def review(vault, digest):
         return current
     if choice not in ("approve " + digest, "reject"):
         return current
-    # Never hold a writer lock during human review. Check the saved payload
-    # and state again after acquiring it, even for an already displayed ID.
-    with inbox(vault) as db:
-        data, original, replacement, _ = load(db, vault, digest)
-        if receipt(db, digest)["state"] == "pending":
-            if choice == "reject":
-                transition(db, digest, "pending", "rejected")
-            else:
-                apply(db, vault, digest, data, original, replacement)
-        return receipt(db, digest)
+    require(not warning or choice == "reject", warning)
+    return decide(vault, digest, data["version"], choice.split()[0])
 
 
 def main():
