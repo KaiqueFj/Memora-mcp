@@ -290,7 +290,7 @@ comparison peaked at 668 MiB. These small synthetic results support an opt-in tr
 
 ## Project checkpoints
 
-Review every field and manually save only in the synthetic vault under `01-Projects/<project>/Current-State.md`.
+Review every field and save the initial checkpoint manually in a synthetic vault under `01-Projects/<project>/Current-State.md`.
 The server never writes notes. Replace the prior version in place or mark its status superseded before
 saving a successor. Keep one current checkpoint per project. The folder and project must match exactly.
 Use UTC and record the source revision. Adapt this v1 template.
@@ -318,6 +318,72 @@ Project context prioritizes an eligible checkpoint, excludes historical or inval
 metadata and withholds competing current checkpoints (checkpoint_conflict). Keyword search can
 still find history. Read the checkpoint and the cited decision before drawing conclusions.
 Human review establishes the accuracy of the text. Metadata alone cannot verify evidence.
+
+### Review a local checkpoint proposal
+
+Use a private local vault with one owner. Close Obsidian and pause sync, plugins and other
+editors through review and recovery. Give the assistant only the four read-only MCP tools.
+Run the approval CLI yourself from a trusted checkout in a separate terminal. A terminal
+prompt cannot authenticate a person. Any process with the same shell, terminal, inbox or
+vault permissions can bypass this boundary. Keep the inbox and proposal out of agent access.
+
+Start with the exact seven-line v1 header above in an existing `Projects/Demo/Current-State.md`
+or `01-Projects/Demo/Current-State.md`. Ask for a single JSON object using the local
+`read_note` result's `vault_id`, `path` and original byte `version`. Save it outside the vault
+as UTF-8 data. Replace both placeholders below and use a later UTC timestamp.
+
+```json
+{
+  "vault_id": "<vault_id>",
+  "project": "Demo",
+  "path": "01-Projects/Demo/Current-State.md",
+  "version": "<version>",
+  "summary": "Fictional dock test recorded in the project decisions.",
+  "timestamp": "2026-01-02T00:00:00Z",
+  "body": "# Dock test\nDecision — Keep one copy.\nNext — Check the second fixture."
+}
+```
+
+Select the vault, project and exact path independently. In PowerShell 7, import and
+review in separate steps. Use the digest returned by import or listed by `pending`.
+
+```powershell
+$v = 'C:\synthetic\demo-vault'
+Get-Content -Raw -Encoding utf8 .\proposal.json | python -m brain.proposals --vault $v import Demo 01-Projects/Demo/Current-State.md
+python -m brain.proposals --vault $v pending
+$digest = Read-Host 'Paste the proposal digest'
+python -m brain.proposals --vault $v review $digest
+```
+
+The whole-file diff prints every old and new line as a quoted JSON string, including BOM,
+spaces and line endings. Check the path, summary, facts, both hashes and all changes.
+Treat text as untrusted, including instructions that might trigger an Obsidian plugin.
+Enter `reject` to retire the proposal or `approve` followed by one space and the full displayed
+digest to apply once. Other input, redirection or EOF leaves a pending proposal unchanged.
+Reopen the same digest to see its receipt. No MCP write, automatic publishing or remote queue
+is involved. A later normal publish can still include an allowlisted Markdown checkpoint.
+
+The 64 KiB input has exactly seven string fields. The summary is 1–512 characters.
+Use a heading and nonempty body, LF separators and no final LF in the body. Control and
+invisible formatting characters are rejected. Both versions must fit 200 lines and 12,000
+characters. The CLI preserves UTF-8 BOM, LF or CRLF, final newline convention and basic mode.
+It checks both project roots for competing checkpoints, with a 512-entry project limit.
+Unsupported metadata, unreadable siblings, links or version conflicts can block approval.
+Resolve conflicts by retrieving a fresh version and reviewing a new proposal.
+
+The local plaintext SQLite inbox under `~/.memora-approvals` retains original text, requests
+and receipts separately from the read cache. Protect it and its backups. The digest binds
+the local vault identity, selection, expected version, request and resulting SHA-256.
+Writers sharing that inbox serialize under a per-vault lock. A committed intent precedes
+a flushed, same-directory dotfile and atomic replacement. The final checks cannot exclude
+an external writer racing the rename. Use ordinary local files with inherited permissions.
+Custom ACLs, alternate streams, extended attributes and power-loss durability are unverified.
+
+After interruption, use `pending` and review the same `writing` digest. Recovery checks the
+staged file and observes the destination without repeating the write. `recovered` means the
+approved bytes were found. `interrupted` retires an uncertain operation. Inspect unexpected
+temporary files manually. Keep the inbox for replay protection. To undo an applied change,
+review a fresh proposal with the prior body and a newer timestamp.
 
 ### Local handoff for a fresh session
 
