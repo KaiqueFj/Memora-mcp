@@ -97,13 +97,49 @@ From this directory:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip --isolated install --only-binary=:all: --require-hashes -r locks/local.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe tests\smoke_mcp.py
 ```
 
 Open **demo-vault** as an additional vault in Obsidian if you want to edit an isolated example.
 Search returns indexed evidence. Read the note to verify it. The server needs no API key or hosted service.
+
+## Run the test suites
+
+From the checkout with the virtual environment active, install the local lock as shown in
+[Install the local candidate](#install-the-local-candidate) or [Try it on Windows](#try-it-on-windows).
+Run the commands individually so a failed command remains visible. The default suite needs no
+PostgreSQL, PDF parser, model or Docker. Desktop tests need Tk and a graphical display.
+
+```sh
+python -m unittest discover -s tests -v
+python -m unittest -v tests.test_proposals tests.test_owner
+python tests/smoke_mcp.py
+python -B -m tests.retrieval --extended
+```
+
+The focused owner suites contain 13 proposal tests and 4 desktop tests. The smoke test starts
+an actual stdio server and checks the four read-only tools. The extended lexical gate covers
+84 queries. For the separate optional model setup and comparison, see
+[Optional offline hybrid search](#optional-offline-hybrid-search).
+
+The following suites are opt-in. Install the matching lock first in the same environment.
+Named module commands report an error if a suite cannot be imported. The existing
+`unittest discover -s tests -p remote_http.py` and `-p local_oauth.py` commands also remain
+available from the checkout.
+
+```sh
+python -m pip --isolated install --only-binary=:all: --require-hashes -r locks/documents.txt
+python -m unittest -v tests.documents
+python -m pip --isolated install --only-binary=:all: --require-hashes -r locks/remote.txt
+```
+
+The document suite runs seven tests with fictional PDF and DOCX files. For the 15 PostgreSQL
+and HTTP tests, use the disposable setup and cleanup in [Reproduce on loopback](#reproduce-on-loopback).
+For the one live Keycloak OAuth test, follow [Exercise OAuth and HTTPS locally](#exercise-oauth-and-https-locally).
+Both require a local Docker engine. To check a reproducible package build and installed smoke
+test, use the [local candidate instructions](#install-the-local-candidate) with the build lock.
 
 ## Local MCP clients
 
@@ -322,7 +358,7 @@ Markdown stays on by default. To try both document formats with disposable ficti
 run the optional suite from the repository. It starts a real stdio client and server.
 
 ```powershell
-.venv/Scripts/python -m pip install -r requirements-documents.txt
+.venv/Scripts/python -m pip --isolated install --only-binary=:all: --require-hashes -r locks/documents.txt
 .venv/Scripts/python -m unittest -v tests.documents
 ```
 
@@ -629,7 +665,7 @@ Avoid hosted clients when data must stay local.
 
 ## Remote read replica (synthetic development only)
 
-Local stdio still needs only requirements.txt. The optional remote service holds approved copies.
+Local stdio uses the local lock. The optional remote service holds approved copies.
 It never mounts a vault. The same four tools use the same parser, line spans and SHA-256 citations.
 PostgreSQL uses a GIN index and the simple text search configuration with OR terms. Ranking and
 tokenization differ from SQLite. Check source versions when following citations across requests.
@@ -645,12 +681,22 @@ provider discovery, TLS termination or off-machine connection is exercised.
 
 ```powershell
 $python = ".\.venv\Scripts\python.exe"
-& $python -m pip install -r requirements-remote.txt
+& $python -m pip --isolated install --only-binary=:all: --require-hashes -r locks/remote.txt
+if ($LASTEXITCODE -ne 0) { throw "Remote dependency installation failed" }
+$project = "memora-test-" + [guid]::NewGuid().ToString("N")
 $env:MEMORA_TEST_PASSWORD = [guid]::NewGuid().ToString("N")
-$env:MEMORA_TEST_DSN = "postgresql://postgres:$($env:MEMORA_TEST_PASSWORD)@127.0.0.1:55467/memora_test"
-docker compose -p memora-demo up -d --wait --wait-timeout 60
-& $python -m unittest discover -s tests -p remote_http.py -v
-docker compose -p memora-demo down -v
+$env:MEMORA_TEST_PORT = "55467"  # Choose an unused loopback port
+$env:MEMORA_TEST_DSN = "postgresql://postgres:$($env:MEMORA_TEST_PASSWORD)@127.0.0.1:$($env:MEMORA_TEST_PORT)/memora_test"
+try {
+    docker compose -p $project up -d --wait --wait-timeout 60
+    if ($LASTEXITCODE -ne 0) { throw "Disposable database startup failed" }
+    & $python -m unittest -v tests.remote_http
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL/HTTP suite failed" }
+} finally {
+    docker compose -p $project down -v
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Cleanup failed for $project" }
+    Remove-Item Env:MEMORA_TEST_DSN,Env:MEMORA_TEST_PASSWORD,Env:MEMORA_TEST_PORT
+}
 ```
 
 The suite includes test_publisher_offline. Two fresh SDK sessions verify the same fictional
@@ -671,7 +717,7 @@ containers and a fresh shell. Leave room for Keycloak (2 CPUs, 1 GiB limit), Pos
 
 ```powershell
 $env:DOCKER_CONTEXT = "desktop-linux"  # Docker Desktop on Windows
-.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p local_oauth.py -v
+.\.venv\Scripts\python.exe -B -m unittest -v tests.local_oauth
 ```
 
 The test adds `compose.oauth.yaml` to the database setup, picks loopback ports and starts
