@@ -29,9 +29,9 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.hashes import SHA256
 from mcp.client.auth.oauth2 import PKCEParameters
 from psycopg import sql
-from remote_http import CHECKPOINT, grant_runtime, headers, tools, uid
 
 from brain.replica import connect, migrate
+from tests.remote_fixtures import CHECKPOINT, grant_runtime, headers, tools, uid
 
 HOST = "127.0.0.1"
 REDIRECT = "https://127.0.0.1:49152/callback"  # Capture Location, never follow the code.

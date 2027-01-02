@@ -44,7 +44,7 @@ With a signed-in Codex CLI and PowerShell on Windows, run these commands from th
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip --isolated install --only-binary=:all: --require-hashes -r locks/local.txt
 .\run-demo.ps1 -Codex
 ```
 
